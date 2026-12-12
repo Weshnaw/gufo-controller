@@ -95,6 +95,13 @@ spec:
     wakeTimeoutSeconds: 600          # readiness budget for a wake (default: 600)
     idleTimeoutSeconds: 300          # gateway auto-warm: spin down after idle (default: 300)
     waitForRoomSeconds: 0            # wait for headroom to free before replying 429; 0 = fail fast
+  # Cost measurement: wakes are always serialized (one model warming or
+  # settling at a time; others briefly queue with a BudgetBlocked reason)
+  # so each measured cost is the model's own node-headroom delta.
+  # SerializedDelta keeps folding until 5 min after ready (captures KV
+  # growth from the first traffic); OneShot freezes at the first ready
+  # sample. High-water across wakes.
+  wakeMeasurement: SerializedDelta   # or OneShot (default: SerializedDelta)
   terminationGraceSeconds: 60        # default: 60
 ```
 
@@ -120,6 +127,10 @@ spec:
   # <git-url>@<revision>, local dir). Presence mounts the fleet's
   # extensions PVC; each is built by an init container if absent.
   extensions: []
+  # true: refresh installed extensions with `gufo extension update` on
+  # every pod start (track registry releases); false (default): the first
+  # build stays pinned until manually updated.
+  extensionAutoUpdate: false
   # Weight provisioning, one sequential init container per entry.
   install: []
   serve:
@@ -312,10 +323,12 @@ spec:
 
 ### Extensions (gemma4 + llm)
 
-Extensions are built once into the fleet's extensions PVC and reused by
-every later pod; declaring one is also what mounts that PVC into the
-serve container. Sources are registry names (`name[@version]`),
-`<git-url>@<revision>`, or a local directory:
+Extensions are built into the fleet's extensions PVC and reused by every
+later pod; declaring one is also what mounts that PVC into the serve
+container. A build is pinned by default; `extensionAutoUpdate: true`
+refreshes it via `gufo extension update` on every pod start instead.
+Sources are registry names (`name[@version]`), `<git-url>@<revision>`,
+or a local directory:
 
 ```yaml
 apiVersion: bfall.me/v1alpha1
@@ -330,6 +343,10 @@ spec:
   enabled: false
   extensions:
     - gemma4
+  # Track registry releases instead of pinning the first build; the init
+  # container then runs `gufo extension update gemma4` on every pod start
+  # (warn-only, a failed update never blocks the wake).
+  extensionAutoUpdate: true
   install:
     - method: hf
       name: unsloth/gemma-4-31B-it-GGUF

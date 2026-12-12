@@ -53,7 +53,13 @@ pub fn desired_deployment(model: &GufoModel, fleet: &GufoFleet, launch: bool) ->
             .iter()
             .enumerate()
             .map(|(index, source)| {
-                build_extension_container(&model_name, index, fleet_spec, source)
+                build_extension_container(
+                    &model_name,
+                    index,
+                    fleet_spec,
+                    source,
+                    model_spec.extension_auto_update,
+                )
             }),
     );
     let volumes = build_volumes(
@@ -410,24 +416,34 @@ done
 }
 
 /// Build the init container that builds and installs one gufo extension
-/// into the fleet's extensions PVC unless a matching entry is already
-/// present.
+/// into the fleet's extensions PVC. Absent entries are installed; when
+/// the model sets `extensionAutoUpdate`, an existing entry is additionally
+/// refreshed via `gufo extension update` (warn-only, so a registry outage
+/// never blocks a wake).
 fn build_extension_container(
     model_name: &str,
     index: usize,
     fleet_spec: &crate::kubernetes::crd::GufoFleetSpec,
     source: &str,
+    auto_update: bool,
 ) -> Container {
     let extensions_mount = &fleet_spec.extensions_mount_path;
     // Registry sources are `name[@version]`; the local directory check
     // uses the bare name as marker.
     let marker = source.split('@').next().unwrap_or(source);
+    let refresh = if auto_update {
+        format!(
+            "else\n  gufo extension update '{marker}' --yes \\\n    || echo \"warn: extension update failed; keeping installed build\"\n"
+        )
+    } else {
+        String::new()
+    };
     let script = format!(
         r#"set -eu
 mkdir -p "$GUFO_EXTENSIONS_DIR"
 if ! find "$GUFO_EXTENSIONS_DIR" -maxdepth 1 -name '*{marker}*' | grep -q .; then
   gufo extension install '{source}' --yes
-fi
+{refresh}fi
 "#,
     );
     Container {

@@ -255,6 +255,21 @@ pub struct TelemetrySpec {
     pub headroom_query: String,
 }
 
+/// How the controller attributes measured per-model headroom cost after a
+/// wake. Both strategies serialize wakes and only fold while the woken
+/// model's own window is open; they differ in when the window closes.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, JsonSchema)]
+pub enum WakeMeasurement {
+    /// Keep folding the delta from wake until a settle window after the
+    /// pod turns ready, capturing KV-cache growth from the first served
+    /// traffic.
+    #[default]
+    SerializedDelta,
+    /// Fold exactly one delta at the first ready observation and freeze
+    /// the cost for this wake; later drift (KV growth) is not recorded.
+    OneShot,
+}
+
 /// Optional cap on how much headroom the fleet may commit to hot models.
 /// A cap never grants more than reality: live headroom always wins when it
 /// is smaller than the cap.
@@ -382,6 +397,12 @@ pub struct GufoFleetSpec {
     /// Gateway wake policy.
     #[serde(default)]
     pub wake: WakeSpec,
+    /// How the measured per-model headroom cost is attributed after a
+    /// wake. Wakes are always serialized (one model warming or settling at
+    /// a time) so each model's cost is its own node-headroom delta; this
+    /// flag chooses when that model's measurement window closes.
+    #[serde(default)]
+    pub wake_measurement: WakeMeasurement,
     /// Pod termination grace period in seconds.
     #[serde(default = "default_termination_grace_seconds")]
     pub termination_grace_seconds: i64,
@@ -464,6 +485,12 @@ pub struct GufoModelSpec {
     /// extensions PVC into the serve container.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<String>,
+    /// Refresh installed extensions on every pod start with
+    /// `gufo extension update <name>`, tracking registry releases instead
+    /// of pinning the first build. Applies to every entry in
+    /// `extensions`; update failures warn and never block a wake.
+    #[serde(default)]
+    pub extension_auto_update: bool,
     /// Serve command and pod extras.
     pub serve: ServeSpec,
 }
@@ -504,9 +531,21 @@ pub struct GufoModelStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_metadata: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     /// Headroom bytes observed immediately before the in-progress wake,
-    /// used to compute the measured cost once the pod is ready.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// used to compute the measured cost while the model's measurement
+    /// window is open. Cleared when the window closes (settled after
+    /// ready, frozen at the one-shot sample, spin-down, or inherited
+    /// stale across a controller restart). Always serialized — no
+    /// `skip_serializing_if` — so the status merge-patch can clear it;
+    /// without that the baseline would be immortal and every later node
+    /// change would be attributed to this model.
+    #[serde(default)]
     pub wake_start_headroom_bytes: Option<i64>,
+    /// RFC 3339 timestamp when the pod first turned ready for the
+    /// in-progress wake; marks the start of the settle window under
+    /// `SerializedDelta`. Like `wakeStartHeadroomBytes`, always serialized
+    /// so a merge-patch can clear it.
+    #[serde(default)]
+    pub wake_ready_at: Option<String>,
     /// Standard conditions; `BudgetBlocked` explains refused wakes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,

@@ -80,19 +80,19 @@ pub async fn route(state: State<AppState>, request: Request) -> Response {
 /// Route one model request: resolve, wake if cold, proxy.
 async fn dispatch(
     state: &AppState,
-    model_name: &str,
+    requested: &str,
     required_modality: Modality,
     path: &str,
     body: bytes::Bytes,
 ) -> Response {
     let models_api: Api<GufoModel> = Api::namespaced(state.client.clone(), &state.namespace);
-    let model = match models_api.get(model_name).await {
-        Ok(model) => model,
-        Err(kube::Error::Api(_)) => {
+    let model = match resolve_model(&models_api, requested).await {
+        Ok(Some(model)) => model,
+        Ok(None) => {
             return openai_error(
                 StatusCode::NOT_FOUND,
                 "model_not_found",
-                &format!("The model `{model_name}` does not appear to exist"),
+                &format!("The model `{requested}` does not appear to exist"),
             );
         }
         Err(error) => {
@@ -104,13 +104,16 @@ async fn dispatch(
             );
         }
     };
+    // From here on everything (deployment/svc names, wake patches, activity
+    // tracking) keys off the resource name; `requested` is the served name.
+    let name = model.name_any();
 
     if model.spec.modality != required_modality {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             &format!(
-                "model `{model_name}` serves {:?}, not {:?}",
+                "model `{requested}` serves {:?}, not {:?}",
                 model.spec.modality, required_modality
             ),
         );
@@ -121,10 +124,29 @@ async fn dispatch(
         Err(response) => return response,
     }
 
-    wake::touch(state, model_name).await;
+    wake::touch(state, &name).await;
     // Served-metadata capture is the controller's job (reconcile fetches a
     // Hot backend's /v1/models entry); the gateway only reads status.
-    forward(state, model_name, path, body).await
+    forward(state, &name, path, body).await
+}
+
+/// Resolve the `model` field of a request to a GufoModel: served names
+/// (`spec.servedModelName`) are the client-facing handle; the resource
+/// name is accepted as an alias. `Ok(None)` means no model matches.
+async fn resolve_model(
+    models_api: &Api<GufoModel>,
+    requested: &str,
+) -> Result<Option<GufoModel>, kube::Error> {
+    match models_api.get(requested).await {
+        Ok(model) => return Ok(Some(model)),
+        Err(kube::Error::Api(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let list = models_api.list(&Default::default()).await?;
+    Ok(list
+        .items
+        .into_iter()
+        .find(|model| model.spec.served_model_name == requested))
 }
 
 /// Outcome of bringing a model to Hot for this request.

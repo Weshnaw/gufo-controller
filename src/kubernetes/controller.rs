@@ -13,7 +13,7 @@ use serde_json::json;
 use tracing::{debug, error, info, warn};
 
 use crate::error::GufoResult;
-use crate::kubernetes::crd::{GufoFleet, GufoModel, GufoModelStatus, ModelPhase};
+use crate::kubernetes::crd::{GufoFleet, GufoModel, GufoModelStatus, ModelPhase, WakeMeasurement};
 use crate::kubernetes::deploy::{desired_deployment, desired_replicas};
 use crate::kubernetes::service::desired_service;
 use crate::kubernetes::telemetry::Telemetry;
@@ -24,6 +24,12 @@ pub const BUDGET_BLOCKED_CONDITION: &str = "BudgetBlocked";
 
 /// Field manager identifying this controller in server-side apply.
 const FIELD_MANAGER: &str = "gufo-controller";
+
+/// How long a woken model keeps folding its headroom delta after the pod
+/// turns ready under `SerializedDelta`. Long enough to capture KV-cache
+/// growth from the traffic that triggered the wake, short enough that a
+/// neighboring model's activity cannot leak into the measurement.
+const SETTLE_AFTER_READY_SECONDS: i64 = 300;
 
 /// Run the model reconcile loop until the process ends.
 pub async fn run(client: Client, namespace: String) -> GufoResult<()> {
@@ -59,6 +65,7 @@ pub async fn run(client: Client, namespace: String) -> GufoResult<()> {
                                 &http,
                                 &models,
                                 &name,
+                                false,
                             )
                             .await
                             {
@@ -72,10 +79,20 @@ pub async fn run(client: Client, namespace: String) -> GufoResult<()> {
             }
         };
         match event {
-            Ok(Event::Apply(model)) | Ok(Event::InitApply(model)) => {
+            Ok(Event::Apply(model)) => {
+                let name = model.name_any();
+                if let Err(error) = reconcile(
+                    &client, &namespace, &telemetry, &http, &models, &name, false,
+                )
+                .await
+                {
+                    error!(model = %name, error = %error, "reconcile failed");
+                }
+            }
+            Ok(Event::InitApply(model)) => {
                 let name = model.name_any();
                 if let Err(error) =
-                    reconcile(&client, &namespace, &telemetry, &http, &models, &name).await
+                    reconcile(&client, &namespace, &telemetry, &http, &models, &name, true).await
                 {
                     error!(model = %name, error = %error, "reconcile failed");
                 }
@@ -91,7 +108,9 @@ pub async fn run(client: Client, namespace: String) -> GufoResult<()> {
     Ok(())
 }
 
-/// Reconcile one model by name.
+/// Reconcile one model by name. `initial` marks a startup replay event
+/// (watcher `InitApply`), used to close measurement windows inherited
+/// from a previous controller session.
 pub async fn reconcile(
     client: &Client,
     namespace: &str,
@@ -99,6 +118,7 @@ pub async fn reconcile(
     http: &reqwest::Client,
     models: &Api<GufoModel>,
     name: &str,
+    initial: bool,
 ) -> GufoResult<()> {
     let model = match models.get(name).await {
         Ok(model) => model,
@@ -130,6 +150,10 @@ pub async fn reconcile(
                         .status
                         .as_ref()
                         .and_then(|status| status.wake_start_headroom_bytes),
+                    wake_ready_at: model
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.wake_ready_at.clone()),
                     conditions: vec![make_condition(
                         "Ready",
                         "False",
@@ -173,7 +197,16 @@ pub async fn reconcile(
             .status
             .as_ref()
             .and_then(|status| status.served_metadata.clone()),
-        wake_start_headroom_bytes: None,
+        // Carried forward; the measurement-window logic below rewrites
+        // these every pass (they no longer survive via merge-patch).
+        wake_start_headroom_bytes: model
+            .status
+            .as_ref()
+            .and_then(|status| status.wake_start_headroom_bytes),
+        wake_ready_at: model
+            .status
+            .as_ref()
+            .and_then(|status| status.wake_ready_at.clone()),
         conditions: Vec::new(),
         observed_generation: model.metadata.generation,
     };
@@ -181,32 +214,46 @@ pub async fn reconcile(
     let hot = model.spec.enabled || model.spec.auto_warm;
     let mut blocked_reason: Option<String> = None;
 
+    // A spun-down model has no open measurement window; drop any stale
+    // baseline so it can never be folded against unrelated node activity.
+    if !hot && current_replicas == 0 {
+        status.wake_start_headroom_bytes = None;
+        status.wake_ready_at = None;
+    }
+
     if hot && current_replicas == 0 {
-        match admission(&model, &fleet, telemetry).await {
-            Admission::Allowed {
-                headroom_bytes,
-                required_bytes,
-            } => {
-                status.wake_start_headroom_bytes = headroom_bytes;
-                info!(model = %name, required_bytes, headroom_bytes,
-                      headroom_known = headroom_bytes.is_some(),
-                      "waking model");
-            }
-            Admission::Blocked {
-                headroom_bytes,
-                required_bytes,
-            } => {
-                blocked_reason = Some(format!(
-                    "wake refused: {} headroom available, {} required",
-                    crate::dashboard::human_bytes(headroom_bytes.unwrap_or(-1)),
-                    crate::dashboard::human_bytes(required_bytes)
-                ));
-                status.wake_start_headroom_bytes = model
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.wake_start_headroom_bytes);
-                warn!(model = %name, required_bytes, headroom_bytes,
-                      "model wake refused: insufficient headroom");
+        // Wakes are serialized: only one model may be warming or settling
+        // its measurement window at a time, so each model's recorded
+        // headroom delta is its own consumption, not a concurrent wake's.
+        if let Some(peer) = pending_wake(models, &deployments, name).await? {
+            blocked_reason = Some(format!(
+                "wake queued: `{peer}` is warming or settling; wakes are serialized so measured cost stays attributable"
+            ));
+            info!(model = %name, queued_behind = %peer, "wake queued behind another model");
+        } else {
+            match admission(&model, &fleet, telemetry).await {
+                Admission::Allowed {
+                    headroom_bytes,
+                    required_bytes,
+                } => {
+                    status.wake_start_headroom_bytes = headroom_bytes;
+                    status.wake_ready_at = None;
+                    info!(model = %name, required_bytes, headroom_bytes,
+                          headroom_known = headroom_bytes.is_some(),
+                          "waking model");
+                }
+                Admission::Blocked {
+                    headroom_bytes,
+                    required_bytes,
+                } => {
+                    blocked_reason = Some(format!(
+                        "wake refused: {} headroom available, {} required",
+                        crate::dashboard::human_bytes(headroom_bytes.unwrap_or(-1)),
+                        crate::dashboard::human_bytes(required_bytes)
+                    ));
+                    warn!(model = %name, required_bytes, headroom_bytes,
+                          "model wake refused: insufficient headroom");
+                }
             }
         }
     }
@@ -272,11 +319,15 @@ pub async fn reconcile(
     }
 
     if ready {
-        let wake_start = model
-            .status
-            .as_ref()
-            .and_then(|status| status.wake_start_headroom_bytes);
-        if let Some(start) = wake_start {
+        // A window carried over a controller restart measured against a
+        // baseline that predates unrelated node activity; close it
+        // without attributing anything. The high-water from its real wake
+        // (recorded by the previous session) remains the cost estimate.
+        if initial && status.wake_start_headroom_bytes.is_some() {
+            debug!(model = %name, "closing wake measurement window inherited from a previous session");
+            status.wake_start_headroom_bytes = None;
+            status.wake_ready_at = None;
+        } else if let Some(start) = status.wake_start_headroom_bytes {
             let now_headroom = match &fleet.spec.telemetry {
                 Some(telemetry_spec) => telemetry.headroom_bytes(telemetry_spec).await,
                 None => None,
@@ -291,6 +342,32 @@ pub async fn reconcile(
                 info!(model = %name, measured_headroom_bytes = measured,
                       high_water_bytes = high_water, "measured model headroom cost");
                 status.measured_headroom_bytes = Some(high_water);
+            }
+            // Close the window per fleet policy: OneShot freezes at the
+            // first ready sample; SerializedDelta keeps folding until the
+            // settle window after ready has elapsed.
+            match fleet.spec.wake_measurement {
+                WakeMeasurement::OneShot => {
+                    status.wake_start_headroom_bytes = None;
+                    status.wake_ready_at = None;
+                }
+                WakeMeasurement::SerializedDelta => {
+                    let now = k8s_openapi::jiff::Timestamp::now();
+                    let settled = status
+                        .wake_ready_at
+                        .as_deref()
+                        .and_then(|stored| stored.parse::<k8s_openapi::jiff::Timestamp>().ok())
+                        .is_some_and(|ready_at| {
+                            now.as_second() - ready_at.as_second() >= SETTLE_AFTER_READY_SECONDS
+                        });
+                    if settled {
+                        debug!(model = %name, "wake measurement window settled");
+                        status.wake_start_headroom_bytes = None;
+                        status.wake_ready_at = None;
+                    } else if status.wake_ready_at.is_none() {
+                        status.wake_ready_at = Some(now.to_string());
+                    }
+                }
             }
         }
     }
@@ -313,6 +390,50 @@ pub async fn reconcile(
 
     set_status(models, &model, status).await?;
     Ok(())
+}
+
+/// Name of another hot model whose wake is still in flight — launched but
+/// not ready, or ready with its measurement window still open — so wakes
+/// can be serialized for attributable cost. A peer whose rollout has hit
+/// its progress deadline (`Progressing=False`) no longer blocks anyone.
+async fn pending_wake(
+    models: &Api<GufoModel>,
+    deployments: &Api<Deployment>,
+    name: &str,
+) -> GufoResult<Option<String>> {
+    let peers = models.list(&Default::default()).await?;
+    for peer in peers.items {
+        let peer_name = peer.name_any();
+        if peer_name == name || !(peer.spec.enabled || peer.spec.auto_warm) {
+            continue;
+        }
+        let Ok(deployment) = deployments.get(&peer_name).await else {
+            continue;
+        };
+        let launched = deployment.spec.replicas.unwrap_or(0) >= 1;
+        if !launched {
+            continue;
+        }
+        let status = deployment.status.as_ref();
+        let ready = status.and_then(|status| status.ready_replicas).unwrap_or(0) >= 1;
+        let window_open = peer
+            .status
+            .as_ref()
+            .and_then(|status| status.wake_start_headroom_bytes)
+            .is_some();
+        let rollout_failed = status
+            .and_then(|status| status.conditions.as_ref())
+            .is_some_and(|conditions| {
+                conditions.iter().any(|condition| {
+                    condition.type_.as_deref() == Some("Progressing")
+                        && condition.status.as_deref() == Some("False")
+                })
+            });
+        if !rollout_failed && (!ready || window_open) {
+            return Ok(Some(peer_name));
+        }
+    }
+    Ok(None)
 }
 
 /// Result of the pre-wake headroom evaluation.

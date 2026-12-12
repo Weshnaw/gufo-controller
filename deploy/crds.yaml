@@ -140,6 +140,17 @@ spec:
                     format: int64
                     type: integer
                 type: object
+              wakeMeasurement:
+                default: SerializedDelta
+                description: |-
+                  How the measured per-model headroom cost is attributed after a
+                  wake. Wakes are always serialized (one model warming or settling at
+                  a time) so each model's cost is its own node-headroom delta; this
+                  flag chooses when that model's measurement window closes.
+                enum:
+                - SerializedDelta
+                - OneShot
+                type: string
             required:
             - hfTokenSecret
             - image
@@ -215,6 +226,14 @@ spec:
               enabled:
                 default: false
                 description: User-controlled desire to keep the model hot (dashboard toggle).
+                type: boolean
+              extensionAutoUpdate:
+                default: false
+                description: |-
+                  Refresh installed extensions on every pod start with
+                  `gufo extension update <name>`, tracking registry releases instead
+                  of pinning the first build. Applies to every entry in
+                  `extensions`; update failures warn and never block a wake.
                 type: boolean
               extensions:
                 description: |-
@@ -519,10 +538,24 @@ spec:
                   the gateway overlays them onto its OpenAI-spec listing.
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              wakeReadyAt:
+                description: |-
+                  RFC 3339 timestamp when the pod first turned ready for the
+                  in-progress wake; marks the start of the settle window under
+                  `SerializedDelta`. Like `wakeStartHeadroomBytes`, always serialized
+                  so a merge-patch can clear it.
+                nullable: true
+                type: string
               wakeStartHeadroomBytes:
                 description: |-
                   Headroom bytes observed immediately before the in-progress wake,
-                  used to compute the measured cost once the pod is ready.
+                  used to compute the measured cost while the model's measurement
+                  window is open. Cleared when the window closes (settled after
+                  ready, frozen at the one-shot sample, spin-down, or inherited
+                  stale across a controller restart). Always serialized — no
+                  `skip_serializing_if` — so the status merge-patch can clear it;
+                  without that the baseline would be immortal and every later node
+                  change would be attributed to this model.
                 format: int64
                 nullable: true
                 type: integer
