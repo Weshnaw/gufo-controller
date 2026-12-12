@@ -108,6 +108,10 @@ pub async fn reconcile(
                         .status
                         .as_ref()
                         .and_then(|status| status.measured_headroom_bytes),
+                    served_metadata: model
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.served_metadata.clone()),
                     wake_start_headroom_bytes: model
                         .status
                         .as_ref()
@@ -151,6 +155,10 @@ pub async fn reconcile(
             .status
             .as_ref()
             .and_then(|status| status.measured_headroom_bytes),
+        served_metadata: model
+            .status
+            .as_ref()
+            .and_then(|status| status.served_metadata.clone()),
         wake_start_headroom_bytes: None,
         conditions: Vec::new(),
         observed_generation: model.metadata.generation,
@@ -175,9 +183,9 @@ pub async fn reconcile(
                 required_bytes,
             } => {
                 blocked_reason = Some(format!(
-                    "wake refused: headroom {} bytes below required {} bytes",
-                    headroom_bytes.unwrap_or(-1),
-                    required_bytes
+                    "wake refused: {} headroom available, {} required",
+                    crate::dashboard::human_bytes(headroom_bytes.unwrap_or(-1)),
+                    crate::dashboard::human_bytes(required_bytes)
                 ));
                 status.wake_start_headroom_bytes = model
                     .status
@@ -189,7 +197,10 @@ pub async fn reconcile(
         }
     }
 
-    let deployment = desired_deployment(&model, &fleet);
+    // A refused wake must not start the Deployment: the model stays cold
+    // with a BudgetBlocked condition until headroom frees up.
+    let launch = hot && blocked_reason.is_none();
+    let deployment = desired_deployment(&model, &fleet, launch);
     let desired_hash = deployment
         .metadata
         .annotations
@@ -203,7 +214,7 @@ pub async fn reconcile(
         .map(String::as_str)
         == desired_hash.as_deref();
 
-    if already_applied && !hot {
+    if already_applied && !launch {
         debug!(model = %name, "desired state already applied");
     } else {
         deployments
@@ -213,7 +224,7 @@ pub async fn reconcile(
                 &Patch::Apply(&deployment),
             )
             .await?;
-        info!(model = %name, replicas = desired_replicas(&model), "applied deployment");
+        info!(model = %name, replicas = desired_replicas(launch), "applied deployment");
     }
 
     let observed = deployments.get(name).await.ok();
@@ -222,7 +233,7 @@ pub async fn reconcile(
         .and_then(|deployment| deployment.status.as_ref())
         .and_then(|status| status.ready_replicas)
         .unwrap_or(0);
-    let spec_replicas = desired_replicas(&model);
+    let spec_replicas = desired_replicas(launch);
     let ready = ready_replicas >= 1 && spec_replicas >= 1;
 
     status.replicas = Some(spec_replicas);
@@ -250,9 +261,12 @@ pub async fn reconcile(
                 && now_headroom < start
             {
                 let measured = start - now_headroom;
+                // Keep the high-water mark across wakes: admission and the
+                // dashboard always plan against the worst run seen.
+                let high_water = status.measured_headroom_bytes.unwrap_or(0).max(measured);
                 info!(model = %name, measured_headroom_bytes = measured,
-                      "measured model headroom cost");
-                status.measured_headroom_bytes = Some(measured);
+                      high_water_bytes = high_water, "measured model headroom cost");
+                status.measured_headroom_bytes = Some(high_water);
             }
         }
     }
@@ -297,14 +311,7 @@ enum Admission {
 /// Unknown headroom (no telemetry or Prometheus outage) fails open; a known
 /// headroom must cover the model's measured cost plus the fleet reserve.
 async fn admission(model: &GufoModel, fleet: &GufoFleet, telemetry: &Telemetry) -> Admission {
-    let reserve = fleet
-        .spec
-        .gpu_budget
-        .as_ref()
-        .and_then(|budget| budget.reserve.as_ref())
-        .and_then(|quantity| quantity.0.parse::<f64>().ok())
-        .map(|value| value as i64)
-        .unwrap_or(0);
+    let reserve = crate::shared::fleet_reserve_bytes(fleet);
     let required = model
         .status
         .as_ref()

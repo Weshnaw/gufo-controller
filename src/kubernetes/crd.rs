@@ -42,6 +42,20 @@ pub enum Modality {
     Video,
 }
 
+impl Modality {
+    /// The `gufo serve` subcommand word for this modality.
+    pub fn subcommand(self) -> &'static str {
+        match self {
+            Modality::Llm => "llm",
+            Modality::Embedding => "embedding",
+            Modality::Rerank => "rerank",
+            Modality::Tts => "tts",
+            Modality::Image => "image",
+            Modality::Video => "video",
+        }
+    }
+}
+
 /// How a model's weights are provisioned into the models PVC before serving.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -49,7 +63,8 @@ pub enum InstallMethod {
     /// `gufo model install <name>` into the gufo content-addressed store.
     #[default]
     Store,
-    /// `hf download <repo>` of selected files into a directory.
+    /// Download files matching the listed patterns from a Hugging Face
+    /// repository via its HTTP API (curl + jq, present in the fleet image).
     Hf,
 }
 
@@ -96,22 +111,135 @@ pub struct HostPathVolume {
     pub mount_path: String,
 }
 
-/// The serve command and pod-level extras for one model.
+/// Speculative decoding backend mode (`--speculative`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeculativeMode {
+    /// DeepSeek V4.1 Flash DSpark drafter.
+    Dspark,
+    /// DFlash2 drafter.
+    Dflash2,
+    /// MTP draft weights (embedded or standalone GGUF).
+    Mtp,
+}
+
+/// A speculative decoding drafter: mode plus the drafter model path.
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeculativeSpec {
+    /// Draft backend mode.
+    pub mode: SpeculativeMode,
+    /// Path to the drafter model (GGUF; for embedded MTP weights, the same
+    /// GGUF as the main model).
+    pub model: String,
+}
+
+impl SpeculativeMode {
+    /// Value for `--speculative`.
+    pub fn flag_value(self) -> &'static str {
+        match self {
+            SpeculativeMode::Dspark => "dspark",
+            SpeculativeMode::Dflash2 => "dflash2",
+            SpeculativeMode::Mtp => "mtp",
+        }
+    }
+
+    /// Per-mode drafter path flag.
+    pub fn model_flag(self) -> &'static str {
+        match self {
+            SpeculativeMode::Dspark => "--dspark-model",
+            SpeculativeMode::Dflash2 => "--dflash-model",
+            SpeculativeMode::Mtp => "--mtp-model",
+        }
+    }
+}
+
+/// Persistent video job storage for `gufo serve video`.
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoJobsSpec {
+    /// Storage root for persistent video jobs (`--root`).
+    pub root: String,
+    /// Completed-artifact TTL in seconds (`--ttl`); server default 3600.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<i64>,
+}
+
+/// A named TTS voice registered with `--voice` (Qwen3-TTS Base).
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceSpec {
+    /// Voice name selected by requests.
+    pub name: String,
+    /// Reference WAV path (`--voice name=PATH`).
+    pub reference: String,
+    /// Language spoken when a request omits it (`--voice-lang`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Reference transcript inline or as a file path (`--voice-text`);
+    /// defaults to a `.txt` sidecar beside the WAV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+}
+
+/// A LoRA adapter registered with `--lora` (Qwen-Image).
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LoraSpec {
+    /// Adapter name selected by requests.
+    pub name: String,
+    /// Adapter file path (`--lora name=PATH`).
+    pub path: String,
+    /// When set, also passed as `--lora-default name:SCALE` so requests
+    /// that omit `loras` apply the adapter at this strength.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_scale: Option<f64>,
+}
+
+/// The serve command and pod-level extras for one model. The controller
+/// renders `gufo serve --host 0.0.0.0 --port <port> <modality> -m <model>
+/// --served-model-name <servedModelName>` plus the optional fields below;
+/// free-form flags go in `extraArgs`.
 #[derive(Serialize, Deserialize, Clone, Debug, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServeSpec {
-    /// Arguments appended to `gufo serve --host 0.0.0.0 --port 8080`,
-    /// starting with the modality word (for example
-    /// `["llm", "--model", "flash-next-q4"]`).
-    pub args: Vec<String>,
-    /// Mount the fleet's extensions PVC at the fleet extensions path.
-    #[serde(default)]
-    pub use_extensions_volume: bool,
+    /// Model directory or GGUF path for `-m` (store name or absolute
+    /// path under the models mount).
+    pub model: String,
+    /// Vision sidecar for LLM models (`--mmproj`); auto-discovered when
+    /// omitted and the model ships one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<String>,
+    /// Speculative decoding drafter for LLM models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative: Option<SpeculativeSpec>,
+    /// Named voices for TTS models (`--voice` and friends).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voices: Vec<VoiceSpec>,
+    /// LoRA adapters for image models (`--lora` and `--lora-default`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loras: Vec<LoraSpec>,
+    /// Synthesize on the XDNA NPU instead of the GPU (`--npu`, TTS only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npu: Option<bool>,
+    /// Preallocated GPU request sessions (`--sessions`; LLM and video).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<i64>,
+    /// Context tokens per session (`--context`; LLM and TTS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<i64>,
+    /// Persistent video job storage (`--root`/`--ttl`, video only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<VideoJobsSpec>,
+    /// Free-form escape-hatch flags appended verbatim after the structured
+    /// ones (for example `["--context", "262144", "--enable-yarn"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
     /// Additional `emptyDir` volumes for job scratch space.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub empty_dir_volumes: Vec<EmptyDirVolume>,
-    /// Additional host device paths beyond the standard `/dev/kfd` and
-    /// `/dev/dri` (for example `/dev/accel/accel0`).
+    /// Additional host device paths beyond the standard `/dev/kfd`,
+    /// `/dev/dri` and `/dev/accel/accel0`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_path_volumes: Vec<HostPathVolume>,
 }
@@ -329,6 +457,13 @@ pub struct GufoModelSpec {
     /// lists one entry per repo.
     #[serde(default)]
     pub install: Vec<InstallSpec>,
+    /// gufo extensions this model needs, each a `gufo extension install`
+    /// source (registry `name[@version]`, local directory, or
+    /// `<git-url>@<revision>`). Each is built by an init container if not
+    /// already present, and listing any extension mounts the fleet's
+    /// extensions PVC into the serve container.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
     /// Serve command and pod extras.
     pub serve: ServeSpec,
 }
@@ -357,10 +492,16 @@ pub struct GufoModelStatus {
     /// Replicas of the owned Deployment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<i32>,
-    /// Headroom bytes this model was measured to occupy, across its most
-    /// recent clean wake; absent until first measured.
+    /// Headroom bytes this model was measured to occupy: the high-water
+    /// mark across all clean wakes, used for admission and display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured_headroom_bytes: Option<i64>,
+    /// The entry the gufo backend itself reported from `/v1/models` after
+    /// a successful wake (its id, created timestamp, capabilities, etc).
+    /// Keys are stored verbatim; absent until the first run, after which
+    /// the gateway overlays them onto its OpenAI-spec listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_metadata: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     /// Headroom bytes observed immediately before the in-progress wake,
     /// used to compute the measured cost once the pod is ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]

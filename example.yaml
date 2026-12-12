@@ -35,15 +35,13 @@ spec:
   fleet: gufo
   servedModelName: flash-next-q4
   modality: llm
-  enabled: false
+  enabled: true
   install:
     - method: store
       name: flash-next-q4
   serve:
-    useExtensionsVolume: false
-    args:
-      - llm
-      - --model
-      - flash-next-q4
-      - --mmproj
-      - /models/flash-next-q4/mmproj-BF16.gguf
+    model: flash-next-q4
+    mmproj: /models/flash-next-q4/mmproj-BF16.gguf
+    speculative:
+      mode: dflash2
+      model: /models/flash-next-q4/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf

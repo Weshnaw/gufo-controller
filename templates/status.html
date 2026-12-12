@@ -12,7 +12,11 @@
     <td>{{ row.name }}</td>
     <td>{{ row.served }}</td>
     <td>{{ row.modality }}</td>
-    <td class="phase-{{ row.phase }}">{{ row.phase }}</td>
+    <td class="phase-{{ row.phase }}">{{ row.phase }}
+      {% if let Some(reason) = row.block_reason %}
+      <div class="blocked">{{ reason }}</div>
+      {% endif %}
+    </td>
     <td>{{ row.cost }}</td>
     <td>
       {% if row.enabled %}
@@ -21,7 +25,7 @@
       </form>
       {% else %}
       <form method="post" action="/api/models/{{ row.name }}?enabled=on" style="display:inline">
-        <button type="submit">go hot</button>
+        <button type="submit"{% if row.block_reason.is_some() %} disabled title="insufficient headroom"{% endif %}>go hot</button>
       </form>
       {% endif %}
     </td>
