@@ -24,7 +24,7 @@ COPY deploy ./deploy
 
 RUN cargo build --release --locked
 
-FROM gcr.io/distroless/cc-debian12:latest
+FROM gcr.io/distroless/cc-debian13:latest
 ARG BUILD_DATE
 ARG VCS_REF
 LABEL org.opencontainers.image.title="gufo-controller" \
