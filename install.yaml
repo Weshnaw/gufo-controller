@@ -519,14 +519,13 @@ spec:
                 nullable: true
                 type: integer
               servedMetadata:
-                additionalProperties: true
                 description: |-
                   The entry the gufo backend itself reported from `/v1/models` after
                   a successful wake (its id, created timestamp, capabilities, etc).
                   Keys are stored verbatim; absent until the first run, after which
                   the gateway overlays them onto its OpenAI-spec listing.
-                nullable: true
                 type: object
+                x-kubernetes-preserve-unknown-fields: true
               wakeStartHeadroomBytes:
                 description: |-
                   Headroom bytes observed immediately before the in-progress wake,
@@ -639,3 +638,24 @@ spec:
             requests:
               cpu: 50m
               memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gufo-controller
+  namespace: ai
+  labels:
+    app.kubernetes.io/name: gufo-controller
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: gufo-controller
+  ports:
+    - name: dashboard
+      port: 80
+      targetPort: dashboard
+      protocol: TCP
+    - name: gateway
+      port: 8080
+      targetPort: gateway
+      protocol: TCP

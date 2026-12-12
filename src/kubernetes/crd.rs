@@ -500,6 +500,7 @@ pub struct GufoModelStatus {
     /// a successful wake (its id, created timestamp, capabilities, etc).
     /// Keys are stored verbatim; absent until the first run, after which
     /// the gateway overlays them onto its OpenAI-spec listing.
+    #[schemars(schema_with = "preserved_json_object")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_metadata: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     /// Headroom bytes observed immediately before the in-progress wake,
@@ -512,4 +513,17 @@ pub struct GufoModelStatus {
     /// Generation this status reflects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
+}
+
+/// Schema for free-form backend JSON that must survive API-server
+/// pruning. The schemars default for untyped maps (`additionalProperties:
+/// true`) is non-structural: the server keeps the top-level keys but
+/// prunes undeclared nested content, e.g. `architecture.input_modalities`
+/// arrives back as `architecture: {}`. Preserving unknown fields keeps the
+/// stored `/v1/models` entry verbatim.
+fn preserved_json_object(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "x-kubernetes-preserve-unknown-fields": true
+    })
 }
