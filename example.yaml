@@ -1,0 +1,49 @@
+apiVersion: bfall.me/v1alpha1
+kind: GufoFleet
+metadata:
+  name: gufo
+  namespace: ai
+spec:
+  image: ghcr.io/gufo-org/toolboxes/gufo-runtime:latest
+  imagePullPolicy: Always
+  nodeSelector:
+    feature.node.kubernetes.io/amd-gpu: "true"
+  modelsPvc: gufo-models
+  modelsMountPath: /models
+  extensionsPvc: gufo-extensions
+  extensionsMountPath: /home/gufo/.local/share/gufo/extensions
+  hfTokenSecret:
+    name: gufo-huggingface
+    key: HF_TOKEN
+  telemetry:
+    prometheusUrl: http://monitoring-kube-prometheus-prometheus.monitoring.svc:9090
+    headroomQuery: node_memory_MemAvailable_bytes{instance="__NODE_IP__"}
+  gpuBudget:
+    reserve: 4Gi
+  wake:
+    wakeTimeoutSeconds: 600
+    idleTimeoutSeconds: 300
+    waitForRoomSeconds: 0
+  terminationGraceSeconds: 60
+---
+apiVersion: bfall.me/v1alpha1
+kind: GufoModel
+metadata:
+  name: gufo-chat
+  namespace: ai
+spec:
+  fleet: gufo
+  servedModelName: flash-next-q4
+  modality: llm
+  enabled: false
+  install:
+    - method: store
+      name: flash-next-q4
+  serve:
+    useExtensionsVolume: false
+    args:
+      - llm
+      - --model
+      - flash-next-q4
+      - --mmproj
+      - /models/flash-next-q4/mmproj-BF16.gguf

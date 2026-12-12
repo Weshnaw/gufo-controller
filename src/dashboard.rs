@@ -1,0 +1,175 @@
+//! Human dashboard: model list with enable/disable toggles, headroom
+//! readout, and consolidated live logs.
+
+pub mod logs;
+
+use askama::Template;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Response};
+use kube::{Api, ResourceExt};
+use serde::Deserialize;
+use serde_json::json;
+use tracing::{info, warn};
+
+use crate::gateway::AppState;
+use crate::kubernetes::crd::{GufoFleet, GufoModel};
+
+/// One row of the models table.
+#[derive(Template)]
+#[template(path = "index.html")]
+pub struct IndexPage {
+    /// Rendered rows, pre-formatted strings.
+    pub rows: Vec<ModelRow>,
+    /// Human-readable current headroom, or "unknown".
+    pub headroom: String,
+    /// Error message banner, if any action failed.
+    pub notice: Option<String>,
+}
+
+/// Presentation data for a single model.
+pub struct ModelRow {
+    /// CR name.
+    pub name: String,
+    /// Served model id.
+    pub served: String,
+    /// Modality label.
+    pub modality: String,
+    /// Phase label.
+    pub phase: String,
+    /// Whether the user has enabled it.
+    pub enabled: bool,
+    /// Measured headroom cost, human-readable.
+    pub cost: String,
+}
+
+/// Render the dashboard index.
+pub async fn index(State(state): State<AppState>, Query(params): Query<NoticeParams>) -> Response {
+    match build_index(&state).await {
+        Ok(mut page) => {
+            page.notice = params.notice;
+            Html(page.render().unwrap_or_else(|error| {
+                warn!(error = %error, "template render failed");
+                "<h1>dashboard template error</h1>".to_string()
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            warn!(error = %error, "dashboard index failed");
+            Html("<h1>dashboard unavailable</h1>").into_response()
+        }
+    }
+}
+
+/// Query parameters carrying an action notice after redirect.
+#[derive(Deserialize, Default)]
+pub struct NoticeParams {
+    /// Optional notice text.
+    pub notice: Option<String>,
+}
+
+/// Gather model and headroom data for the index page.
+async fn build_index(state: &AppState) -> crate::error::GufoResult<IndexPage> {
+    let models_api: Api<GufoModel> = Api::namespaced(state.client.clone(), &state.namespace);
+    let models = models_api.list(&Default::default()).await?;
+
+    let mut rows = Vec::new();
+    for model in &models.items {
+        rows.push(ModelRow {
+            name: model.name_any(),
+            served: model.spec.served_model_name.clone(),
+            modality: model.spec.modality.to_string(),
+            phase: model
+                .status
+                .as_ref()
+                .and_then(|status| status.phase)
+                .map(|phase| phase.to_string())
+                .unwrap_or_else(|| "Unknown".to_string()),
+            enabled: model.spec.enabled,
+            cost: model
+                .status
+                .as_ref()
+                .and_then(|status| status.measured_headroom_bytes)
+                .map(human_bytes)
+                .unwrap_or_else(|| "not yet measured".to_string()),
+        });
+    }
+
+    let headroom = current_headroom(state).await;
+    Ok(IndexPage {
+        rows,
+        headroom,
+        notice: None,
+    })
+}
+
+/// Headroom string from the first fleet that configures telemetry.
+async fn current_headroom(state: &AppState) -> String {
+    let fleets: Api<GufoFleet> = Api::namespaced(state.client.clone(), &state.namespace);
+    let Ok(list) = fleets.list(&Default::default()).await else {
+        return "unknown".to_string();
+    };
+    for fleet in list.items {
+        if let Some(telemetry) = fleet.spec.telemetry
+            && let Some(bytes) = state.telemetry.headroom_bytes(&telemetry).await
+        {
+            return human_bytes(bytes);
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Query parameters for toggles.
+#[derive(Deserialize, Default)]
+pub struct EnabledForm {
+    /// Desired enabled value as "on"/"off".
+    pub enabled: Option<String>,
+}
+
+/// Toggle a model's enabled flag (the dashboard's Hot/Clock switch).
+pub async fn set_enabled(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Query(form): Query<EnabledForm>,
+) -> Response {
+    let enable = matches!(form.enabled.as_deref(), Some("on") | Some("true"));
+    let models_api: Api<GufoModel> = Api::namespaced(state.client.clone(), &state.namespace);
+    let patch = json!({ "spec": { "enabled": enable } });
+    match models_api
+        .patch(
+            &name,
+            &kube::api::PatchParams::default(),
+            &kube::api::Patch::Merge(&patch),
+        )
+        .await
+    {
+        Ok(_) => {
+            info!(model = %name, enable, "dashboard toggled model");
+            axum::response::Redirect::to(&format!(
+                "/?notice={name}+set+{}",
+                if enable { "hot" } else { "cold" }
+            ))
+            .into_response()
+        }
+        Err(error) => {
+            warn!(model = %name, error = %error, "dashboard toggle failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to update {name}"),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Format a byte count with binary units.
+pub fn human_bytes(bytes: i64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value.abs() >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}

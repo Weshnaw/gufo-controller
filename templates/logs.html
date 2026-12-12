@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>gufo logs</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem; background: #0d1117; color: #dfe6ec; }
+    select, a { color: #7fd1ff; }
+    select { background: #161b22; color: #dfe6ec; border: 1px solid #2a333d;
+             padding: 0.35rem; border-radius: 5px; }
+    pre { background: #161b22; padding: 1rem; border-radius: 8px;
+          height: 75vh; overflow-y: auto; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>gufo logs</h1>
+  <p>
+    Model:
+    <select id="model">
+      {% for name in models %}
+      <option value="{{ name }}">{{ name }}</option>
+      {% endfor %}
+    </select>
+    · <a href="/">models</a>
+  </p>
+  <pre id="out"></pre>
+  <script>
+    let source = null;
+    const out = document.getElementById("out");
+    function connect() {
+      if (source) source.close();
+      out.textContent = "";
+      const model = document.getElementById("model").value;
+      source = new EventSource("/logs/stream?model=" + encodeURIComponent(model));
+      source.addEventListener("log", (e) => {
+        out.textContent += e.data + "\n";
+        out.scrollTop = out.scrollHeight;
+      });
+    }
+    document.getElementById("model").addEventListener("change", connect);
+    if (document.getElementById("model").value) connect();
+  </script>
+</body>
+</html>
