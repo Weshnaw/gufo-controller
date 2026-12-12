@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference};
 
-use crate::kubernetes::crd::{GROUP, GufoModel, VERSION};
+use crate::kubernetes::crd::{GROUP, GufoFleet, GufoModel, VERSION};
 
 /// Name of the annotation holding the hash of the last applied desired
 /// object, used to skip no-op server-side applies.
@@ -61,4 +61,20 @@ pub fn make_condition(
         status: status.to_string(),
         type_: condition_type.to_string(),
     }
+}
+
+/// Fleet headroom reserve in bytes; the amount that must stay free even
+/// with all fleet models hot. Zero when the fleet sets no budget.
+///
+/// Shared by controller admission, gateway capacity checks, and the
+/// dashboard's button gating so all three agree on the same floor.
+pub fn fleet_reserve_bytes(fleet: &GufoFleet) -> i64 {
+    fleet
+        .spec
+        .gpu_budget
+        .as_ref()
+        .and_then(|budget| budget.reserve.as_ref())
+        .and_then(|quantity| quantity.0.parse::<f64>().ok())
+        .map(|value| value as i64)
+        .unwrap_or(0)
 }

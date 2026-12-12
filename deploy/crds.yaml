@@ -216,6 +216,16 @@ spec:
                 default: false
                 description: User-controlled desire to keep the model hot (dashboard toggle).
                 type: boolean
+              extensions:
+                description: |-
+                  gufo extensions this model needs, each a `gufo extension install`
+                  source (registry `name[@version]`, local directory, or
+                  `<git-url>@<revision>`). Each is built by an init container if not
+                  already present, and listing any extension mounts the fleet's
+                  extensions PVC into the serve container.
+                items:
+                  type: string
+                type: array
               fleet:
                 description: Name of the `GufoFleet` this model belongs to.
                 type: string
@@ -272,14 +282,11 @@ spec:
               serve:
                 description: Serve command and pod extras.
                 properties:
-                  args:
-                    description: |-
-                      Arguments appended to `gufo serve --host 0.0.0.0 --port 8080`,
-                      starting with the modality word (for example
-                      `["llm", "--model", "flash-next-q4"]`).
-                    items:
-                      type: string
-                    type: array
+                  context:
+                    description: Context tokens per session (`--context`; LLM and TTS).
+                    format: int64
+                    nullable: true
+                    type: integer
                   emptyDirVolumes:
                     description: Additional `emptyDir` volumes for job scratch space.
                     items:
@@ -296,10 +303,17 @@ spec:
                       - name
                       type: object
                     type: array
+                  extraArgs:
+                    description: |-
+                      Free-form escape-hatch flags appended verbatim after the structured
+                      ones (for example `["--context", "262144", "--enable-yarn"]`).
+                    items:
+                      type: string
+                    type: array
                   hostPathVolumes:
                     description: |-
-                      Additional host device paths beyond the standard `/dev/kfd` and
-                      `/dev/dri` (for example `/dev/accel/accel0`).
+                      Additional host device paths beyond the standard `/dev/kfd`,
+                      `/dev/dri` and `/dev/accel/accel0`.
                     items:
                       description: A host device path mounted into the serve container (GPU devices).
                       properties:
@@ -318,12 +332,112 @@ spec:
                       - name
                       type: object
                     type: array
-                  useExtensionsVolume:
-                    default: false
-                    description: Mount the fleet's extensions PVC at the fleet extensions path.
+                  jobs:
+                    description: Persistent video job storage (`--root`/`--ttl`, video only).
+                    nullable: true
+                    properties:
+                      root:
+                        description: Storage root for persistent video jobs (`--root`).
+                        type: string
+                      ttlSeconds:
+                        description: Completed-artifact TTL in seconds (`--ttl`); server default 3600.
+                        format: int64
+                        nullable: true
+                        type: integer
+                    required:
+                    - root
+                    type: object
+                  loras:
+                    description: LoRA adapters for image models (`--lora` and `--lora-default`).
+                    items:
+                      description: A LoRA adapter registered with `--lora` (Qwen-Image).
+                      properties:
+                        defaultScale:
+                          description: |-
+                            When set, also passed as `--lora-default name:SCALE` so requests
+                            that omit `loras` apply the adapter at this strength.
+                          format: double
+                          nullable: true
+                          type: number
+                        name:
+                          description: Adapter name selected by requests.
+                          type: string
+                        path:
+                          description: Adapter file path (`--lora name=PATH`).
+                          type: string
+                      required:
+                      - name
+                      - path
+                      type: object
+                    type: array
+                  mmproj:
+                    description: |-
+                      Vision sidecar for LLM models (`--mmproj`); auto-discovered when
+                      omitted and the model ships one.
+                    nullable: true
+                    type: string
+                  model:
+                    description: |-
+                      Model directory or GGUF path for `-m` (store name or absolute
+                      path under the models mount).
+                    type: string
+                  npu:
+                    description: Synthesize on the XDNA NPU instead of the GPU (`--npu`, TTS only).
+                    nullable: true
                     type: boolean
+                  sessions:
+                    description: Preallocated GPU request sessions (`--sessions`; LLM and video).
+                    format: int64
+                    nullable: true
+                    type: integer
+                  speculative:
+                    description: Speculative decoding drafter for LLM models.
+                    nullable: true
+                    properties:
+                      mode:
+                        description: Draft backend mode.
+                        enum:
+                        - dspark
+                        - dflash2
+                        - mtp
+                        type: string
+                      model:
+                        description: |-
+                          Path to the drafter model (GGUF; for embedded MTP weights, the same
+                          GGUF as the main model).
+                        type: string
+                    required:
+                    - mode
+                    - model
+                    type: object
+                  voices:
+                    description: Named voices for TTS models (`--voice` and friends).
+                    items:
+                      description: A named TTS voice registered with `--voice` (Qwen3-TTS Base).
+                      properties:
+                        language:
+                          description: Language spoken when a request omits it (`--voice-lang`).
+                          nullable: true
+                          type: string
+                        name:
+                          description: Voice name selected by requests.
+                          type: string
+                        reference:
+                          description: Reference WAV path (`--voice name=PATH`).
+                          type: string
+                        transcript:
+                          description: |-
+                            Reference transcript inline or as a file path (`--voice-text`);
+                            defaults to a `.txt` sidecar beside the WAV.
+                          nullable: true
+                          type: string
+                      required:
+                      - name
+                      - reference
+                      type: object
+                    type: array
                 required:
-                - args
+                - model
                 type: object
               servedModelName:
                 description: Model name advertised through `/v1/models` and matched on requests.
@@ -373,8 +487,8 @@ spec:
                 type: array
               measuredHeadroomBytes:
                 description: |-
-                  Headroom bytes this model was measured to occupy, across its most
-                  recent clean wake; absent until first measured.
+                  Headroom bytes this model was measured to occupy: the high-water
+                  mark across all clean wakes, used for admission and display.
                 format: int64
                 nullable: true
                 type: integer
@@ -397,6 +511,15 @@ spec:
                 format: int32
                 nullable: true
                 type: integer
+              servedMetadata:
+                additionalProperties: true
+                description: |-
+                  The entry the gufo backend itself reported from `/v1/models` after
+                  a successful wake (its id, created timestamp, capabilities, etc).
+                  Keys are stored verbatim; absent until the first run, after which
+                  the gateway overlays them onto its OpenAI-spec listing.
+                nullable: true
+                type: object
               wakeStartHeadroomBytes:
                 description: |-
                   Headroom bytes observed immediately before the in-progress wake,

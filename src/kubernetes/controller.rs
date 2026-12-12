@@ -29,6 +29,11 @@ const FIELD_MANAGER: &str = "gufo-controller";
 pub async fn run(client: Client, namespace: String) -> GufoResult<()> {
     let models: Api<GufoModel> = Api::namespaced(client.clone(), &namespace);
     let telemetry = Telemetry::new();
+    // Short-lived backend fetches for served-metadata capture.
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_default();
 
     info!(namespace = %namespace, "model controller starting");
     let mut stream = Box::pin(watcher(models.clone(), Config::default().any_semantic()));
@@ -47,8 +52,15 @@ pub async fn run(client: Client, namespace: String) -> GufoResult<()> {
                     Ok(list) => {
                         for model in list.items {
                             let name = model.name_any();
-                            if let Err(error) =
-                                reconcile(&client, &namespace, &telemetry, &models, &name).await
+                            if let Err(error) = reconcile(
+                                &client,
+                                &namespace,
+                                &telemetry,
+                                &http,
+                                &models,
+                                &name,
+                            )
+                            .await
                             {
                                 error!(model = %name, error = %error, "resync reconcile failed");
                             }
@@ -62,7 +74,8 @@ pub async fn run(client: Client, namespace: String) -> GufoResult<()> {
         match event {
             Ok(Event::Apply(model)) | Ok(Event::InitApply(model)) => {
                 let name = model.name_any();
-                if let Err(error) = reconcile(&client, &namespace, &telemetry, &models, &name).await
+                if let Err(error) =
+                    reconcile(&client, &namespace, &telemetry, &http, &models, &name).await
                 {
                     error!(model = %name, error = %error, "reconcile failed");
                 }
@@ -83,6 +96,7 @@ pub async fn reconcile(
     client: &Client,
     namespace: &str,
     telemetry: &Telemetry,
+    http: &reqwest::Client,
     models: &Api<GufoModel>,
     name: &str,
 ) -> GufoResult<()> {
@@ -108,6 +122,10 @@ pub async fn reconcile(
                         .status
                         .as_ref()
                         .and_then(|status| status.measured_headroom_bytes),
+                    served_metadata: model
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.served_metadata.clone()),
                     wake_start_headroom_bytes: model
                         .status
                         .as_ref()
@@ -151,6 +169,10 @@ pub async fn reconcile(
             .status
             .as_ref()
             .and_then(|status| status.measured_headroom_bytes),
+        served_metadata: model
+            .status
+            .as_ref()
+            .and_then(|status| status.served_metadata.clone()),
         wake_start_headroom_bytes: None,
         conditions: Vec::new(),
         observed_generation: model.metadata.generation,
@@ -175,9 +197,9 @@ pub async fn reconcile(
                 required_bytes,
             } => {
                 blocked_reason = Some(format!(
-                    "wake refused: headroom {} bytes below required {} bytes",
-                    headroom_bytes.unwrap_or(-1),
-                    required_bytes
+                    "wake refused: {} headroom available, {} required",
+                    crate::dashboard::human_bytes(headroom_bytes.unwrap_or(-1)),
+                    crate::dashboard::human_bytes(required_bytes)
                 ));
                 status.wake_start_headroom_bytes = model
                     .status
@@ -189,7 +211,10 @@ pub async fn reconcile(
         }
     }
 
-    let deployment = desired_deployment(&model, &fleet);
+    // A refused wake must not start the Deployment: the model stays cold
+    // with a BudgetBlocked condition until headroom frees up.
+    let launch = hot && blocked_reason.is_none();
+    let deployment = desired_deployment(&model, &fleet, launch);
     let desired_hash = deployment
         .metadata
         .annotations
@@ -203,7 +228,7 @@ pub async fn reconcile(
         .map(String::as_str)
         == desired_hash.as_deref();
 
-    if already_applied && !hot {
+    if already_applied && !launch {
         debug!(model = %name, "desired state already applied");
     } else {
         deployments
@@ -213,7 +238,7 @@ pub async fn reconcile(
                 &Patch::Apply(&deployment),
             )
             .await?;
-        info!(model = %name, replicas = desired_replicas(&model), "applied deployment");
+        info!(model = %name, replicas = desired_replicas(launch), "applied deployment");
     }
 
     let observed = deployments.get(name).await.ok();
@@ -222,7 +247,7 @@ pub async fn reconcile(
         .and_then(|deployment| deployment.status.as_ref())
         .and_then(|status| status.ready_replicas)
         .unwrap_or(0);
-    let spec_replicas = desired_replicas(&model);
+    let spec_replicas = desired_replicas(launch);
     let ready = ready_replicas >= 1 && spec_replicas >= 1;
 
     status.replicas = Some(spec_replicas);
@@ -235,6 +260,16 @@ pub async fn reconcile(
     } else {
         ModelPhase::Cold
     });
+
+    // A Hot serve with no captured metadata (e.g. a Deployment that
+    // survived a controller restart) is answered from the backend itself:
+    // fetch its /v1/models entry so the gateway can overlay capabilities,
+    // created timestamps, and owned_by. Failure leaves the placeholder in
+    // place; the 15s resync retries until captured.
+    if ready && status.served_metadata.is_none() {
+        status.served_metadata =
+            capture_served_metadata(http, namespace, name, &model.spec.served_model_name).await;
+    }
 
     if ready {
         let wake_start = model
@@ -250,9 +285,12 @@ pub async fn reconcile(
                 && now_headroom < start
             {
                 let measured = start - now_headroom;
+                // Keep the high-water mark across wakes: admission and the
+                // dashboard always plan against the worst run seen.
+                let high_water = status.measured_headroom_bytes.unwrap_or(0).max(measured);
                 info!(model = %name, measured_headroom_bytes = measured,
-                      "measured model headroom cost");
-                status.measured_headroom_bytes = Some(measured);
+                      high_water_bytes = high_water, "measured model headroom cost");
+                status.measured_headroom_bytes = Some(high_water);
             }
         }
     }
@@ -297,14 +335,7 @@ enum Admission {
 /// Unknown headroom (no telemetry or Prometheus outage) fails open; a known
 /// headroom must cover the model's measured cost plus the fleet reserve.
 async fn admission(model: &GufoModel, fleet: &GufoFleet, telemetry: &Telemetry) -> Admission {
-    let reserve = fleet
-        .spec
-        .gpu_budget
-        .as_ref()
-        .and_then(|budget| budget.reserve.as_ref())
-        .and_then(|quantity| quantity.0.parse::<f64>().ok())
-        .map(|value| value as i64)
-        .unwrap_or(0);
+    let reserve = crate::shared::fleet_reserve_bytes(fleet);
     let required = model
         .status
         .as_ref()
@@ -326,6 +357,54 @@ async fn admission(model: &GufoModel, fleet: &GufoFleet, telemetry: &Telemetry) 
             headroom_bytes: other,
             required_bytes: required,
         },
+    }
+}
+
+/// Fetch the backend's `/v1/models` and return the entry it self-reports
+/// (matching `served_id`, else the first entry), stored verbatim as
+/// `status.servedMetadata`. Any failure returns `None`; reconcile retries.
+async fn capture_served_metadata(
+    http: &reqwest::Client,
+    namespace: &str,
+    name: &str,
+    served_id: &str,
+) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+    let url = format!("http://{name}.{namespace}/v1/models");
+    let body = match http.get(&url).send().await {
+        Ok(response) => match response.json::<serde_json::Value>().await {
+            Ok(body) => body,
+            Err(error) => {
+                warn!(model = %name, error = %error, "backend model listing unreadable");
+                return None;
+            }
+        },
+        Err(error) => {
+            warn!(model = %name, error = %error, "backend model listing unreachable");
+            return None;
+        }
+    };
+    let entry = body
+        .get("data")
+        .and_then(|data| data.as_array())
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.get("id").and_then(|id| id.as_str()) == Some(served_id))
+                .or_else(|| items.first())
+        })
+        .cloned();
+    match entry {
+        Some(entry) => match serde_json::from_value(entry) {
+            Ok(parsed) => Some(parsed),
+            Err(error) => {
+                warn!(model = %name, error = %error, "backend model entry malformed");
+                None
+            }
+        },
+        None => {
+            warn!(model = %name, "backend model listing had no entries");
+            None
+        }
     }
 }
 

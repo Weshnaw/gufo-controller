@@ -38,6 +38,9 @@ pub async fn route(state: State<AppState>, request: Request) -> Response {
     if path == "/v1/models" || path == "/models" {
         return list_models(&state).await;
     }
+    if path == "/info/models" {
+        return info_models(&state).await;
+    }
     let Some(required_modality) = modality_for_path(&path) else {
         return openai_error(
             StatusCode::NOT_FOUND,
@@ -119,6 +122,8 @@ async fn dispatch(
     }
 
     wake::touch(state, model_name).await;
+    // Served-metadata capture is the controller's job (reconcile fetches a
+    // Hot backend's /v1/models entry); the gateway only reads status.
     forward(state, model_name, path, body).await
 }
 
@@ -240,14 +245,7 @@ enum Capacity {
 
 /// Evaluate headroom against the model's measured cost plus fleet reserve.
 async fn capacity_check(state: &AppState, fleet: &GufoFleet, model: &GufoModel) -> Capacity {
-    let reserve = fleet
-        .spec
-        .gpu_budget
-        .as_ref()
-        .and_then(|budget| budget.reserve.as_ref())
-        .and_then(|quantity| quantity.0.parse::<f64>().ok())
-        .map(|value| value as i64)
-        .unwrap_or(0);
+    let reserve = crate::shared::fleet_reserve_bytes(fleet);
     let required = model
         .status
         .as_ref()
@@ -336,39 +334,103 @@ async fn forward(state: &AppState, model_name: &str, path: &str, body: bytes::By
     (status, response_headers, Body::from_stream(stream)).into_response()
 }
 
-/// List the full catalog: every model, hot or cold.
+/// List models in strict OpenAI `models.list` shape. gufo-specific data
+/// lives under `/info/models` so this stays client-compatible.
 async fn list_models(state: &AppState) -> Response {
+    match list_catalog(state).await {
+        Ok(models) => {
+            let data: Vec<serde_json::Value> = models
+                .iter()
+                .map(|model| {
+                    // Placeholders for a never-run model; overlaid with
+                    // what the gufo backend reported after its first run.
+                    let mut entry = json!({
+                        "id": model.spec.served_model_name,
+                        "object": "model",
+                        "created": model
+                            .metadata
+                            .creation_timestamp
+                            .as_ref()
+                            .map(|time| time.0.as_second())
+                            .unwrap_or(0),
+                        "owned_by": "gufo",
+                    });
+                    if let (Some(metadata), Some(target)) = (
+                        model
+                            .status
+                            .as_ref()
+                            .and_then(|status| status.served_metadata.as_ref()),
+                        entry.as_object_mut(),
+                    ) {
+                        for (key, value) in metadata {
+                            if key != "id" && key != "object" {
+                                target.insert(key.clone(), value.clone());
+                            }
+                        }
+                    }
+                    entry
+                })
+                .collect();
+            axum::Json(json!({ "object": "list", "data": data })).into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+/// gufo catalog: every model with its fleet-side state (phase, enabled,
+/// measured headroom cost). Deliberately outside the `/v1` namespace.
+async fn info_models(state: &AppState) -> Response {
+    match list_catalog(state).await {
+        Ok(models) => {
+            let data: Vec<serde_json::Value> = models
+                .iter()
+                .map(|model| {
+                    json!({
+                        "id": model.spec.served_model_name,
+                        "object": "gufo.model",
+                        "name": model.name_any(),
+                        "fleet": model.spec.fleet,
+                        "modality": model.spec.modality.to_string(),
+                        "phase": model
+                            .status
+                            .as_ref()
+                            .and_then(|status| status.phase)
+                            .map(|phase| phase.to_string()),
+                        "enabled": model.spec.enabled,
+                        "autoWarm": model.spec.auto_warm,
+                        "measuredHeadroomBytes": model
+                            .status
+                            .as_ref()
+                            .and_then(|status| status.measured_headroom_bytes),
+                        "servedMetadata": model
+                            .status
+                            .as_ref()
+                            .and_then(|status| status.served_metadata.as_ref()),
+                    })
+                })
+                .collect();
+            axum::Json(json!({ "object": "list", "data": data })).into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+/// Fetch all GufoModels, producing an OpenAI-shaped error response on
+/// failure so both catalog endpoints share the failure path.
+async fn list_catalog(state: &AppState) -> Result<Vec<GufoModel>, Response> {
     let models_api: Api<GufoModel> = Api::namespaced(state.client.clone(), &state.namespace);
-    let models = match models_api.list(&Default::default()).await {
-        Ok(models) => models,
-        Err(error) => {
+    models_api
+        .list(&Default::default())
+        .await
+        .map(|list| list.items)
+        .map_err(|error| {
             warn!(error = %error, "model catalog listing failed");
-            return openai_error(
+            openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "api_error",
                 "model catalog unavailable",
-            );
-        }
-    };
-    let data: Vec<serde_json::Value> = models
-        .items
-        .iter()
-        .map(|model| {
-            json!({
-                "id": model.spec.served_model_name,
-                "object": "model",
-                "created": 0,
-                "owned_by": "gufo",
-                "gufo_phase": model
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.phase)
-                    .map(|phase| phase.to_string()),
-                "gufo_enabled": model.spec.enabled,
-            })
+            )
         })
-        .collect();
-    axum::Json(json!({ "object": "list", "data": data })).into_response()
 }
 
 /// Build an OpenAI-shaped JSON error response.

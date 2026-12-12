@@ -41,6 +41,9 @@ pub struct ModelRow {
     pub enabled: bool,
     /// Measured headroom cost, human-readable.
     pub cost: String,
+    /// Why enabling is (or was) refused for lack of headroom; disables the
+    /// go-hot button and is shown on the row.
+    pub block_reason: Option<String>,
 }
 
 /// Render the dashboard index.
@@ -108,9 +111,56 @@ pub async fn status(State(state): State<AppState>) -> Response {
 async fn build_index(state: &AppState) -> crate::error::GufoResult<IndexPage> {
     let models_api: Api<GufoModel> = Api::namespaced(state.client.clone(), &state.namespace);
     let models = models_api.list(&Default::default()).await?;
+    let fleets_api: Api<GufoFleet> = Api::namespaced(state.client.clone(), &state.namespace);
+    let fleets = fleets_api
+        .list(&Default::default())
+        .await
+        .unwrap_or(kube::core::ObjectList {
+            types: Default::default(),
+            items: Vec::new(),
+            metadata: Default::default(),
+        });
+
+    // Live headroom per telemetry-bearing fleet, queried once per build so
+    // the header and the per-row gating agree.
+    let mut headrooms = std::collections::HashMap::new();
+    for fleet in &fleets.items {
+        if let Some(telemetry) = &fleet.spec.telemetry {
+            headrooms.insert(
+                fleet.name_any(),
+                state.telemetry.headroom_bytes(telemetry).await,
+            );
+        }
+    }
 
     let mut rows = Vec::new();
     for model in &models.items {
+        let fleet = fleets
+            .items
+            .iter()
+            .find(|candidate| candidate.name_any() == model.spec.fleet);
+        let headroom = fleet
+            .and_then(|candidate| headrooms.get(&candidate.name_any()))
+            .copied()
+            .flatten();
+        let cost = model
+            .status
+            .as_ref()
+            .and_then(|status| status.measured_headroom_bytes);
+        let block_reason = blocked_message(model).or_else(|| {
+            // Pre-empt a refused wake: explain a disabled button before the
+            // user ever attempts the toggle.
+            let required =
+                cost.unwrap_or(0) + fleet.map(crate::shared::fleet_reserve_bytes).unwrap_or(0);
+            match (headroom, cost) {
+                (Some(headroom), Some(_)) if headroom < required => Some(format!(
+                    "wake would be refused: {} headroom available, {} required",
+                    human_bytes(headroom),
+                    human_bytes(required)
+                )),
+                _ => None,
+            }
+        });
         rows.push(ModelRow {
             name: model.name_any(),
             served: model.spec.served_model_name.clone(),
@@ -122,16 +172,18 @@ async fn build_index(state: &AppState) -> crate::error::GufoResult<IndexPage> {
                 .map(|phase| phase.to_string())
                 .unwrap_or_else(|| "Unknown".to_string()),
             enabled: model.spec.enabled,
-            cost: model
-                .status
-                .as_ref()
-                .and_then(|status| status.measured_headroom_bytes)
+            cost: cost
                 .map(human_bytes)
                 .unwrap_or_else(|| "not yet measured".to_string()),
+            block_reason,
         });
     }
 
-    let headroom = current_headroom(state).await;
+    let headroom = headrooms
+        .values()
+        .find_map(|value| *value)
+        .map(human_bytes)
+        .unwrap_or_else(|| "unknown".to_string());
     Ok(IndexPage {
         rows,
         headroom,
@@ -139,20 +191,18 @@ async fn build_index(state: &AppState) -> crate::error::GufoResult<IndexPage> {
     })
 }
 
-/// Headroom string from the first fleet that configures telemetry.
-async fn current_headroom(state: &AppState) -> String {
-    let fleets: Api<GufoFleet> = Api::namespaced(state.client.clone(), &state.namespace);
-    let Ok(list) = fleets.list(&Default::default()).await else {
-        return "unknown".to_string();
-    };
-    for fleet in list.items {
-        if let Some(telemetry) = fleet.spec.telemetry
-            && let Some(bytes) = state.telemetry.headroom_bytes(&telemetry).await
-        {
-            return human_bytes(bytes);
-        }
-    }
-    "unknown".to_string()
+/// Message from a currently-active BudgetBlocked condition, if any.
+fn blocked_message(model: &GufoModel) -> Option<String> {
+    model
+        .status
+        .as_ref()?
+        .conditions
+        .iter()
+        .find(|condition| {
+            condition.type_ == crate::kubernetes::controller::BUDGET_BLOCKED_CONDITION
+                && condition.status == "True"
+        })
+        .map(|condition| condition.message.clone())
 }
 
 /// Query parameters for toggles.
@@ -179,7 +229,7 @@ pub async fn set_enabled(
         )
         .await
     {
-        Ok(_) => {
+        Ok(_model) => {
             info!(model = %name, enable, "dashboard toggled model");
             axum::response::Redirect::to(&format!(
                 "/?notice={name}+set+{}",

@@ -27,7 +27,10 @@ pub const SERVE_PORT: i32 = 8080;
 pub const SERVE_PORT_NAME: &str = "http";
 
 /// Compute the desired Deployment for a model within its resolved fleet.
-pub fn desired_deployment(model: &GufoModel, fleet: &GufoFleet) -> Deployment {
+///
+/// `launch` is false when the user wants the model cold or admission
+/// refused the wake; the Deployment is then scaled to zero.
+pub fn desired_deployment(model: &GufoModel, fleet: &GufoFleet, launch: bool) -> Deployment {
     let model_name = model
         .metadata
         .name
@@ -38,13 +41,26 @@ pub fn desired_deployment(model: &GufoModel, fleet: &GufoFleet) -> Deployment {
 
     let labels = generated_labels(&model_name);
     let serve_container = build_serve_container(model, fleet);
-    let init_containers: Vec<Container> = model_spec
+    let mut init_containers: Vec<Container> = model_spec
         .install
         .iter()
         .enumerate()
         .map(|(index, install)| build_install_container(&model_name, index, fleet_spec, install))
         .collect();
-    let volumes = build_volumes(model_name.as_str(), fleet_spec, &model_spec.serve);
+    init_containers.extend(
+        model_spec
+            .extensions
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                build_extension_container(&model_name, index, fleet_spec, source)
+            }),
+    );
+    let volumes = build_volumes(
+        fleet_spec,
+        &model_spec.serve,
+        !model_spec.extensions.is_empty(),
+    );
 
     let pod_spec = PodSpec {
         node_selector: Some(fleet_spec.node_selector.clone()),
@@ -73,7 +89,7 @@ pub fn desired_deployment(model: &GufoModel, fleet: &GufoFleet) -> Deployment {
             ..Default::default()
         },
         spec: DeploymentSpec {
-            replicas: Some(desired_replicas(model)),
+            replicas: Some(desired_replicas(launch)),
             strategy: Some(DeploymentStrategy {
                 type_: Some("Recreate".to_string()),
                 ..Default::default()
@@ -106,14 +122,10 @@ pub fn desired_deployment(model: &GufoModel, fleet: &GufoFleet) -> Deployment {
     deployment
 }
 
-/// Replicas desired right now: hot when the user enabled the model or the
-/// gateway is holding it warm.
-pub fn desired_replicas(model: &GufoModel) -> i32 {
-    if model.spec.enabled || model.spec.auto_warm {
-        1
-    } else {
-        0
-    }
+/// Replicas desired right now for a model whose admission outcome is
+/// captured by `launch` (hot intent that passed headroom admission).
+pub fn desired_replicas(launch: bool) -> i32 {
+    if launch { 1 } else { 0 }
 }
 
 /// Build the privileged serve container running `gufo serve`.
@@ -126,9 +138,81 @@ fn build_serve_container(model: &GufoModel, fleet: &GufoFleet) -> Container {
     let serve = &model.spec.serve;
     let models_mount = &fleet.spec.models_mount_path;
 
+    let mut command: Vec<String> = vec![
+        "gufo".to_string(),
+        "serve".to_string(),
+        "--host".to_string(),
+        "0.0.0.0".to_string(),
+        "--port".to_string(),
+        SERVE_PORT.to_string(),
+        model.spec.modality.subcommand().to_string(),
+        "-m".to_string(),
+        serve.model.clone(),
+        "--served-model-name".to_string(),
+        model.spec.served_model_name.clone(),
+    ];
+    if let Some(mmproj) = &serve.mmproj {
+        command.extend(["--mmproj".to_string(), mmproj.clone()]);
+    }
+    if let Some(speculative) = &serve.speculative {
+        command.extend([
+            "--speculative".to_string(),
+            speculative.mode.flag_value().to_string(),
+            speculative.mode.model_flag().to_string(),
+            speculative.model.clone(),
+        ]);
+    }
+    for voice in &serve.voices {
+        command.extend([
+            "--voice".to_string(),
+            format!("{}={}", voice.name, voice.reference),
+        ]);
+        if let Some(language) = &voice.language {
+            command.extend([
+                "--voice-lang".to_string(),
+                format!("{}={}", voice.name, language),
+            ]);
+        }
+        if let Some(transcript) = &voice.transcript {
+            command.extend([
+                "--voice-text".to_string(),
+                format!("{}={}", voice.name, transcript),
+            ]);
+        }
+    }
+    for lora in &serve.loras {
+        command.extend(["--lora".to_string(), format!("{}={}", lora.name, lora.path)]);
+        if let Some(scale) = lora.default_scale {
+            command.extend([
+                "--lora-default".to_string(),
+                format!("{}:{}", lora.name, scale),
+            ]);
+        }
+    }
+    if let Some(npu) = serve.npu {
+        command.push(format!("--npu={npu}"));
+    }
+    if let Some(sessions) = serve.sessions {
+        command.extend(["--sessions".to_string(), sessions.to_string()]);
+    }
+    if let Some(context) = serve.context {
+        command.extend(["--context".to_string(), context.to_string()]);
+    }
+    if let Some(jobs) = &serve.jobs {
+        command.extend(["--root".to_string(), jobs.root.clone()]);
+        if let Some(ttl) = jobs.ttl_seconds {
+            command.extend(["--ttl".to_string(), ttl.to_string()]);
+        }
+    }
+    command.extend(serve.extra_args.iter().cloned());
+
     let script = format!(
-        "ulimit -l unlimited\nexec gufo serve --host 0.0.0.0 --port {SERVE_PORT} {}",
-        serve.args.join(" ")
+        "ulimit -l unlimited\nexec {}",
+        command
+            .iter()
+            .map(|argument| format!("'{}'", argument.replace('\'', r"'\''")))
+            .collect::<Vec<_>>()
+            .join(" ")
     );
 
     let mut volume_mounts = vec![
@@ -148,8 +232,13 @@ fn build_serve_container(model: &GufoModel, fleet: &GufoFleet) -> Container {
             mount_path: "/dev/dri".to_string(),
             ..Default::default()
         },
+        VolumeMount {
+            name: "dev-accel".to_string(),
+            mount_path: "/dev/accel/accel0".to_string(),
+            ..Default::default()
+        },
     ];
-    if serve.use_extensions_volume {
+    if !model.spec.extensions.is_empty() {
         volume_mounts.push(VolumeMount {
             name: "extensions".to_string(),
             mount_path: fleet.spec.extensions_mount_path.clone(),
@@ -256,20 +345,47 @@ fn build_install_container(
                     .unwrap_or(&install.name)
                     .to_string()
             });
-            let mut script = String::from(
-                "python -c 'import huggingface_hub' 2>/dev/null || python -m pip install \
-                 --no-cache-dir 'huggingface_hub[cli]'\nhf download",
+            // The fleet image ships curl and jq but no Python, so files are
+            // fetched from the Hugging Face HTTP API instead of `hf download`:
+            // list the pinned revision's tree (paginated), case-match each
+            // requested file or pattern, then download with resume/skip.
+            let revision = install.revision.as_deref().unwrap_or("main");
+            let patterns = match &install.files {
+                Some(files) => files
+                    .iter()
+                    .map(|file| {
+                        if file.contains(['*', '?', '[']) {
+                            file.clone()
+                        } else {
+                            format!("'{file}'")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|"),
+                None => "*".to_string(),
+            };
+            let script = format!(
+                r#"set -eu
+repo='{repo}'
+rev='{revision}'
+dir='{models_mount}/{local_dir}'
+base=https://huggingface.co
+mkdir -p "$dir"
+url="$base/api/models/$repo/tree/$rev?recursive=true&limit=1000"
+while [ -n "$url" ]; do
+  headers=$(mktemp)
+  body=$(curl -sfL -H "Authorization: Bearer $HF_TOKEN" -D "$headers" "$url")
+  url=$(tr -d '\r' < "$headers" | sed -n 's/.*<\([^>]*\)>; *rel="next".*/\1/p' | head -n1)
+  printf '%s\n' "$body" | jq -r '.[] | select(.type=="file") | .path' | while IFS= read -r path; do
+    case "$path" in {patterns}) ;; *) continue ;; esac
+    [ -s "$dir/$path" ] && continue
+    mkdir -p "$dir/$(dirname "$path")"
+    curl -fL --retry 3 -C - -H "Authorization: Bearer $HF_TOKEN" -o "$dir/$path" "$base/$repo/resolve/$rev/$path"
+  done
+done
+"#,
+                repo = install.name,
             );
-            script.push_str(&format!(" {}", install.name));
-            if let Some(revision) = &install.revision {
-                script.push_str(&format!(" --revision {revision}"));
-            }
-            script.push_str(&format!(" --local-dir {models_mount}/{local_dir}"));
-            if let Some(files) = &install.files {
-                for file in files {
-                    script.push_str(&format!(" \\\n  {file}"));
-                }
-            }
             (
                 Some(vec!["/bin/sh".to_string(), "-ec".to_string()]),
                 Some(vec![script]),
@@ -293,12 +409,54 @@ fn build_install_container(
     }
 }
 
-/// Assemble pod volumes: models PVC, optional extensions PVC, the standard
-/// GPU device hostPaths, and any model-specific extras.
+/// Build the init container that builds and installs one gufo extension
+/// into the fleet's extensions PVC unless a matching entry is already
+/// present.
+fn build_extension_container(
+    model_name: &str,
+    index: usize,
+    fleet_spec: &crate::kubernetes::crd::GufoFleetSpec,
+    source: &str,
+) -> Container {
+    let extensions_mount = &fleet_spec.extensions_mount_path;
+    // Registry sources are `name[@version]`; the local directory check
+    // uses the bare name as marker.
+    let marker = source.split('@').next().unwrap_or(source);
+    let script = format!(
+        r#"set -eu
+mkdir -p "$GUFO_EXTENSIONS_DIR"
+if ! find "$GUFO_EXTENSIONS_DIR" -maxdepth 1 -name '*{marker}*' | grep -q .; then
+  gufo extension install '{source}' --yes
+fi
+"#,
+    );
+    Container {
+        name: format!("{model_name}-extension-{index}"),
+        image: Some(fleet_spec.image.clone()),
+        image_pull_policy: Some(fleet_spec.image_pull_policy.clone()),
+        command: Some(vec!["/bin/sh".to_string(), "-ec".to_string()]),
+        args: Some(vec![script]),
+        env: Some(vec![EnvVar {
+            name: "GUFO_EXTENSIONS_DIR".to_string(),
+            value: Some(extensions_mount.clone()),
+            value_from: None,
+        }]),
+        volume_mounts: Some(vec![VolumeMount {
+            name: "extensions".to_string(),
+            mount_path: extensions_mount.clone(),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    }
+}
+
+/// Assemble pod volumes: models PVC, the extensions PVC when any model
+/// extension is declared, the standard GPU device hostPaths, and any
+/// model-specific extras.
 fn build_volumes(
-    _model_name: &str,
     fleet_spec: &crate::kubernetes::crd::GufoFleetSpec,
     serve: &crate::kubernetes::crd::ServeSpec,
+    use_extensions: bool,
 ) -> Vec<Volume> {
     let mut volumes = vec![Volume {
         name: "models".to_string(),
@@ -309,9 +467,7 @@ fn build_volumes(
         ..Default::default()
     }];
 
-    if serve.use_extensions_volume
-        && let Some(extensions_pvc) = &fleet_spec.extensions_pvc
-    {
+    if use_extensions && let Some(extensions_pvc) = &fleet_spec.extensions_pvc {
         volumes.push(Volume {
             name: "extensions".to_string(),
             persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
@@ -334,6 +490,14 @@ fn build_volumes(
         name: "dev-dri".to_string(),
         host_path: Some(HostPathVolumeSource {
             path: "/dev/dri".to_string(),
+            type_: None,
+        }),
+        ..Default::default()
+    });
+    volumes.push(Volume {
+        name: "dev-accel".to_string(),
+        host_path: Some(HostPathVolumeSource {
+            path: "/dev/accel/accel0".to_string(),
             type_: None,
         }),
         ..Default::default()
