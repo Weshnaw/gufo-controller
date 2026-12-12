@@ -433,7 +433,7 @@ fn build_extension_container(
     let marker = source.split('@').next().unwrap_or(source);
     let refresh = if auto_update {
         format!(
-            "else\n  gufo extension update '{marker}' --yes \\\n    || echo \"warn: extension update failed; keeping installed build\"\n"
+            "else\n  gufo extension update '{marker}' \\\n    || echo \"warn: extension update failed; keeping installed build\"\n"
         )
     } else {
         String::new()
