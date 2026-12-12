@@ -15,39 +15,35 @@
     button { background: #2b6cb0; border: 0; color: white; padding: 0.35rem 0.8rem;
              border-radius: 5px; cursor: pointer; }
     button.off { background: #566270; }
+    .stale { opacity: 0.5; }
   </style>
 </head>
 <body>
   <h1>gufo models</h1>
-  <p>Headroom on GPU node: <strong>{{ headroom }}</strong> · <a href="/logs">logs</a></p>
-  {% if let Some(text) = notice %}
-  <p class="notice">{{ text }}</p>
-  {% endif %}
-  <table>
-    <tr>
-      <th>Model</th><th>Served as</th><th>Modality</th>
-      <th>Phase</th><th>Measured cost</th><th></th>
-    </tr>
-    {% for row in rows %}
-    <tr>
-      <td>{{ row.name }}</td>
-      <td>{{ row.served }}</td>
-      <td>{{ row.modality }}</td>
-      <td class="phase-{{ row.phase }}">{{ row.phase }}</td>
-      <td>{{ row.cost }}</td>
-      <td>
-        {% if row.enabled %}
-        <form method="post" action="/api/models/{{ row.name }}?enabled=off" style="display:inline">
-          <button class="off" type="submit">go cold</button>
-        </form>
-        {% else %}
-        <form method="post" action="/api/models/{{ row.name }}?enabled=on" style="display:inline">
-          <button type="submit">go hot</button>
-        </form>
-        {% endif %}
-      </td>
-    </tr>
-    {% endfor %}
-  </table>
+  <div id="status">{% include "status.html" %}</div>
+  <script>
+    // Poll the status fragment so headroom, phases, and measured costs stay
+    // live without a manual refresh. The container swaps atomically.
+    const container = document.getElementById("status");
+    async function refreshStatus() {
+      try {
+        const response = await fetch("/status", { headers: { Accept: "text/html" } });
+        if (!response.ok) throw new Error(response.status);
+        container.innerHTML = await response.text();
+        container.classList.remove("stale");
+      } catch {
+        container.classList.add("stale");
+      }
+    }
+    setInterval(refreshStatus, 5000);
+    // Submit toggles without a full page reload; fall back to the plain
+    // form post if fetch is unavailable.
+    container.addEventListener("submit", (event) => {
+      event.preventDefault();
+      fetch(event.target.action, { method: "POST" })
+        .then(refreshStatus)
+        .catch(() => event.target.submit());
+    });
+  </script>
 </body>
 </html>

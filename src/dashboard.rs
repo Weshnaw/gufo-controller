@@ -68,6 +68,42 @@ pub struct NoticeParams {
     pub notice: Option<String>,
 }
 
+/// The status fragment re-fetched by the dashboard's poll loop, so
+/// headroom, phases, and measured costs update without a page reload.
+#[derive(Template)]
+#[template(path = "status.html")]
+pub struct StatusPage {
+    /// Rendered rows, pre-formatted strings.
+    pub rows: Vec<ModelRow>,
+    /// Human-readable current headroom, or "unknown".
+    pub headroom: String,
+    /// Error message banner, if any action failed.
+    pub notice: Option<String>,
+}
+
+/// Render only the status fragment (polling endpoint).
+pub async fn status(State(state): State<AppState>) -> Response {
+    match build_index(&state).await {
+        Ok(page) => Html(
+            StatusPage {
+                rows: page.rows,
+                headroom: page.headroom,
+                notice: None,
+            }
+            .render()
+            .unwrap_or_else(|error| {
+                warn!(error = %error, "status fragment render failed");
+                String::new()
+            }),
+        )
+        .into_response(),
+        Err(error) => {
+            warn!(error = %error, "status fragment failed");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
 /// Gather model and headroom data for the index page.
 async fn build_index(state: &AppState) -> crate::error::GufoResult<IndexPage> {
     let models_api: Api<GufoModel> = Api::namespaced(state.client.clone(), &state.namespace);

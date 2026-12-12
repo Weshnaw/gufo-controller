@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gufo-controller
+  namespace: ai
+  labels:
+    app.kubernetes.io/name: gufo-controller
+    app.kubernetes.io/part-of: gufo
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gufo-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gufo-controller
+        app.kubernetes.io/part-of: gufo
+    spec:
+      serviceAccountName: gufo-controller
+      containers:
+        - name: gufo-controller
+          image: ghcr.io/Weshnaw/gufo-controller/gufo-controller:latest
+          imagePullPolicy: Always
+          args:
+            - --namespace
+            - ai
+          ports:
+            - name: gateway
+              containerPort: 8080
+              protocol: TCP
+            - name: dashboard
+              containerPort: 8090
+              protocol: TCP
+          env:
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi

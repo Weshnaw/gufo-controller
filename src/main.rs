@@ -136,6 +136,7 @@ async fn main() -> error::GufoResult<()> {
         .with_state(state.clone());
     let dashboard_app = Router::new()
         .route("/", get(dashboard::index))
+        .route("/status", get(dashboard::status))
         .route("/logs", get(dashboard::logs::page))
         .route("/logs/stream", get(dashboard::logs::stream))
         .route("/api/models/{name}", post(dashboard::set_enabled))
@@ -173,8 +174,6 @@ fn render_manifest_bundle() -> String {
     let fragments = [
         include_str!("../deploy/rbac.yaml"),
         include_str!("../deploy/deployment.yaml"),
-        include_str!("../deploy/examples/gufofleet.yaml"),
-        include_str!("../deploy/examples/gufomodels.yaml"),
     ];
     let mut bundle = String::from(MANIFEST_HEADER);
     bundle.push_str(CRDS_YAML);
