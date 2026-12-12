@@ -17,7 +17,11 @@
       <div class="blocked">{{ reason }}</div>
       {% endif %}
     </td>
-    <td>{{ row.cost }}</td>
+    <td>{{ row.cost }}
+      {% if let Some(note) = row.status_note %}
+      <div class="settling">{{ note }}</div>
+      {% endif %}
+    </td>
     <td>
       {% if row.enabled %}
       <form method="post" action="/api/models/{{ row.name }}?enabled=off" style="display:inline">

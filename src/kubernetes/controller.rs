@@ -29,7 +29,7 @@ const FIELD_MANAGER: &str = "gufo-controller";
 /// turns ready under `SerializedDelta`. Long enough to capture KV-cache
 /// growth from the traffic that triggered the wake, short enough that a
 /// neighboring model's activity cannot leak into the measurement.
-const SETTLE_AFTER_READY_SECONDS: i64 = 300;
+pub(crate) const SETTLE_AFTER_READY_SECONDS: i64 = 300;
 
 /// Run the model reconcile loop until the process ends.
 pub async fn run(client: Client, namespace: String) -> GufoResult<()> {
@@ -227,9 +227,10 @@ pub async fn reconcile(
         // headroom delta is its own consumption, not a concurrent wake's.
         if let Some(peer) = pending_wake(models, &deployments, name).await? {
             blocked_reason = Some(format!(
-                "wake queued: `{peer}` is warming or settling; wakes are serialized so measured cost stays attributable"
+                "wake deferred: `{peer}` is currently warming or settling (wakes run one at a time so measured cost stays attributable)"
             ));
-            info!(model = %name, queued_behind = %peer, "wake queued behind another model");
+            info!(model = %name, blocked_by = %peer,
+                  "wake deferred: another model is warming or settling");
         } else {
             match admission(&model, &fleet, telemetry).await {
                 Admission::Allowed {

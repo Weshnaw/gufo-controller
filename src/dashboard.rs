@@ -13,7 +13,8 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::gateway::AppState;
-use crate::kubernetes::crd::{GufoFleet, GufoModel};
+use crate::kubernetes::controller::SETTLE_AFTER_READY_SECONDS;
+use crate::kubernetes::crd::{GufoFleet, GufoModel, WakeMeasurement};
 
 /// One row of the models table.
 #[derive(Template)]
@@ -41,6 +42,10 @@ pub struct ModelRow {
     pub enabled: bool,
     /// Measured headroom cost, human-readable.
     pub cost: String,
+    /// Measurement-window hint under the cost: set while this model's
+    /// headroom-cost window is open (loading, or settling before the
+    /// SerializedDelta window closes).
+    pub status_note: Option<String>,
     /// Why enabling is (or was) refused for lack of headroom; disables the
     /// go-hot button and is shown on the row.
     pub block_reason: Option<String>,
@@ -175,6 +180,7 @@ async fn build_index(state: &AppState) -> crate::error::GufoResult<IndexPage> {
             cost: cost
                 .map(human_bytes)
                 .unwrap_or_else(|| "not yet measured".to_string()),
+            status_note: measurement_note(model, fleet),
             block_reason,
         });
     }
@@ -189,6 +195,43 @@ async fn build_index(state: &AppState) -> crate::error::GufoResult<IndexPage> {
         headroom,
         notice: None,
     })
+}
+
+/// Measurement-window hint for the cost cell: shown while the model's
+/// headroom-cost window is open. `wake_start` set means the window exists;
+/// `wake_ready_at` set means the pod turned ready and (under
+/// `SerializedDelta`) the settle countdown is running.
+fn measurement_note(model: &GufoModel, fleet: Option<&GufoFleet>) -> Option<String> {
+    let status = model.status.as_ref()?;
+    status.wake_start_headroom_bytes?;
+    let one_shot =
+        fleet.is_some_and(|fleet| matches!(fleet.spec.wake_measurement, WakeMeasurement::OneShot));
+    let ready_at = status
+        .wake_ready_at
+        .as_deref()
+        .and_then(|stored| stored.parse::<k8s_openapi::jiff::Timestamp>().ok());
+    let Some(ready_at) = ready_at else {
+        // Window open, pod not observed ready yet (or OneShot mid-flight).
+        return Some(if one_shot {
+            "measuring cost".to_string()
+        } else {
+            "measuring cost (loading)".to_string()
+        });
+    };
+    if one_shot {
+        return Some("measuring cost".to_string());
+    }
+    let remaining = SETTLE_AFTER_READY_SECONDS
+        - (k8s_openapi::jiff::Timestamp::now().as_second() - ready_at.as_second());
+    if remaining > 0 {
+        Some(format!(
+            "settling · {:0}:{:02} left",
+            remaining / 60,
+            remaining % 60
+        ))
+    } else {
+        Some("finalizing measurement".to_string())
+    }
 }
 
 /// Message from a currently-active BudgetBlocked condition, if any.
