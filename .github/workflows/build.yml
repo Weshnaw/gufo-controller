@@ -4,8 +4,18 @@ on:
   push:
     branches: [master, develop]
     tags: ["v*"]
+    paths-ignore:
+      - "**.md"
+      - "example.yaml"
+      - ".gitignore"
+      - ".github/workflows/lint.yml"
   pull_request:
     branches: [master, develop]
+    paths-ignore:
+      - "**.md"
+      - "example.yaml"
+      - ".gitignore"
+      - ".github/workflows/lint.yml"
 
 env:
   REGISTRY: ghcr.io

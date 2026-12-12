@@ -616,7 +616,7 @@ spec:
       serviceAccountName: gufo-controller
       containers:
         - name: gufo-controller
-          image: ghcr.io/Weshnaw/gufo-controller/gufo-controller:latest
+          image: ghcr.io/weshnaw/gufo-controller:latest
           imagePullPolicy: Always
           args:
             - --namespace
