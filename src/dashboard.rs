@@ -229,17 +229,8 @@ pub async fn set_enabled(
         )
         .await
     {
-        Ok(model) => {
+        Ok(_model) => {
             info!(model = %name, enable, "dashboard toggled model");
-            if enable {
-                // A dashboard-driven wake counts as the first run too:
-                // capture the backend's self-reported metadata once Hot.
-                crate::gateway::proxy::schedule_metadata_capture(
-                    &state,
-                    &name,
-                    &model.spec.served_model_name,
-                );
-            }
             axum::response::Redirect::to(&format!(
                 "/?notice={name}+set+{}",
                 if enable { "hot" } else { "cold" }

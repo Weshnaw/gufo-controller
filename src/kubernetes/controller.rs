@@ -29,6 +29,11 @@ const FIELD_MANAGER: &str = "gufo-controller";
 pub async fn run(client: Client, namespace: String) -> GufoResult<()> {
     let models: Api<GufoModel> = Api::namespaced(client.clone(), &namespace);
     let telemetry = Telemetry::new();
+    // Short-lived backend fetches for served-metadata capture.
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_default();
 
     info!(namespace = %namespace, "model controller starting");
     let mut stream = Box::pin(watcher(models.clone(), Config::default().any_semantic()));
@@ -47,8 +52,15 @@ pub async fn run(client: Client, namespace: String) -> GufoResult<()> {
                     Ok(list) => {
                         for model in list.items {
                             let name = model.name_any();
-                            if let Err(error) =
-                                reconcile(&client, &namespace, &telemetry, &models, &name).await
+                            if let Err(error) = reconcile(
+                                &client,
+                                &namespace,
+                                &telemetry,
+                                &http,
+                                &models,
+                                &name,
+                            )
+                            .await
                             {
                                 error!(model = %name, error = %error, "resync reconcile failed");
                             }
@@ -62,7 +74,8 @@ pub async fn run(client: Client, namespace: String) -> GufoResult<()> {
         match event {
             Ok(Event::Apply(model)) | Ok(Event::InitApply(model)) => {
                 let name = model.name_any();
-                if let Err(error) = reconcile(&client, &namespace, &telemetry, &models, &name).await
+                if let Err(error) =
+                    reconcile(&client, &namespace, &telemetry, &http, &models, &name).await
                 {
                     error!(model = %name, error = %error, "reconcile failed");
                 }
@@ -83,6 +96,7 @@ pub async fn reconcile(
     client: &Client,
     namespace: &str,
     telemetry: &Telemetry,
+    http: &reqwest::Client,
     models: &Api<GufoModel>,
     name: &str,
 ) -> GufoResult<()> {
@@ -247,6 +261,21 @@ pub async fn reconcile(
         ModelPhase::Cold
     });
 
+    // A Hot serve with no captured metadata (e.g. a Deployment that
+    // survived a controller restart) is answered from the backend itself:
+    // fetch its /v1/models entry so the gateway can overlay capabilities,
+    // created timestamps, and owned_by. Failure leaves the placeholder in
+    // place; the 15s resync retries until captured.
+    if ready && status.served_metadata.is_none() {
+        status.served_metadata = capture_served_metadata(
+            http,
+            namespace,
+            name,
+            &model.spec.served_model_name,
+        )
+        .await;
+    }
+
     if ready {
         let wake_start = model
             .status
@@ -333,6 +362,54 @@ async fn admission(model: &GufoModel, fleet: &GufoFleet, telemetry: &Telemetry) 
             headroom_bytes: other,
             required_bytes: required,
         },
+    }
+}
+
+/// Fetch the backend's `/v1/models` and return the entry it self-reports
+/// (matching `served_id`, else the first entry), stored verbatim as
+/// `status.servedMetadata`. Any failure returns `None`; reconcile retries.
+async fn capture_served_metadata(
+    http: &reqwest::Client,
+    namespace: &str,
+    name: &str,
+    served_id: &str,
+) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+    let url = format!("http://{name}.{namespace}/v1/models");
+    let body = match http.get(&url).send().await {
+        Ok(response) => match response.json::<serde_json::Value>().await {
+            Ok(body) => body,
+            Err(error) => {
+                warn!(model = %name, error = %error, "backend model listing unreadable");
+                return None;
+            }
+        },
+        Err(error) => {
+            warn!(model = %name, error = %error, "backend model listing unreachable");
+            return None;
+        }
+    };
+    let entry = body
+        .get("data")
+        .and_then(|data| data.as_array())
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.get("id").and_then(|id| id.as_str()) == Some(served_id))
+                .or_else(|| items.first())
+        })
+        .cloned();
+    match entry {
+        Some(entry) => match serde_json::from_value(entry) {
+            Ok(parsed) => Some(parsed),
+            Err(error) => {
+                warn!(model = %name, error = %error, "backend model entry malformed");
+                None
+            }
+        },
+        None => {
+            warn!(model = %name, "backend model listing had no entries");
+            None
+        }
     }
 }
 

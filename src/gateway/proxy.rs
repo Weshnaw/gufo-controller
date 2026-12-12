@@ -122,79 +122,9 @@ async fn dispatch(
     }
 
     wake::touch(state, model_name).await;
-    // First hot request for a model without captured metadata: fetch the
-    // backend's own /v1/models entry in the background.
-    if model
-        .status
-        .as_ref()
-        .and_then(|status| status.served_metadata.as_ref())
-        .is_none()
-    {
-        schedule_metadata_capture(state, model_name, &model.spec.served_model_name);
-    }
+    // Served-metadata capture is the controller's job (reconcile fetches a
+    // Hot backend's /v1/models entry); the gateway only reads status.
     forward(state, model_name, path, body).await
-}
-
-/// Spawn a background task that waits for the model to be ready and then
-/// stores the backend's self-reported `/v1/models` entry on the CR status.
-pub fn schedule_metadata_capture(state: &AppState, model_name: &str, served_id: &str) {
-    let capture_state = state.clone();
-    let name = model_name.to_string();
-    let served = served_id.to_string();
-    tokio::spawn(async move {
-        let ready =
-            wait_until_ready(&capture_state, &name, std::time::Duration::from_secs(600)).await;
-        if ready {
-            capture_served_metadata(&capture_state, &name, &served).await;
-        }
-    });
-}
-
-/// Fetch the backend's `/v1/models` and persist the matching entry as
-/// `status.servedMetadata`. Failure is logged only: placeholders remain.
-async fn capture_served_metadata(state: &AppState, model_name: &str, served_id: &str) {
-    let url = format!("http://{}.{}/v1/models", model_name, state.namespace);
-    let response = match state.http.get(&url).send().await {
-        Ok(response) => response,
-        Err(error) => {
-            warn!(model = %model_name, error = %error, "backend model listing unreachable");
-            return;
-        }
-    };
-    let body = match response.json::<serde_json::Value>().await {
-        Ok(body) => body,
-        Err(error) => {
-            warn!(model = %model_name, error = %error, "backend model listing unreadable");
-            return;
-        }
-    };
-    let Some(entry) = body
-        .get("data")
-        .and_then(|data| data.as_array())
-        .and_then(|items| {
-            items
-                .iter()
-                .find(|item| item.get("id").and_then(|id| id.as_str()) == Some(served_id))
-                .or_else(|| items.first())
-        })
-        .cloned()
-    else {
-        warn!(model = %model_name, "backend model listing had no entries");
-        return;
-    };
-    let models_api: Api<GufoModel> = Api::namespaced(state.client.clone(), &state.namespace);
-    let patch = json!({ "status": { "servedMetadata": entry } });
-    match models_api
-        .patch_status(
-            model_name,
-            &kube::api::PatchParams::default(),
-            &kube::api::Patch::Merge(&patch),
-        )
-        .await
-    {
-        Ok(_) => info!(model = %model_name, "captured backend served metadata"),
-        Err(error) => warn!(model = %model_name, error = %error, "storing served metadata failed"),
-    }
 }
 
 /// Outcome of bringing a model to Hot for this request.
