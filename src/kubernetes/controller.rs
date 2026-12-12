@@ -267,13 +267,8 @@ pub async fn reconcile(
     // created timestamps, and owned_by. Failure leaves the placeholder in
     // place; the 15s resync retries until captured.
     if ready && status.served_metadata.is_none() {
-        status.served_metadata = capture_served_metadata(
-            http,
-            namespace,
-            name,
-            &model.spec.served_model_name,
-        )
-        .await;
+        status.served_metadata =
+            capture_served_metadata(http, namespace, name, &model.spec.served_model_name).await;
     }
 
     if ready {
