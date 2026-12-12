@@ -45,3 +45,24 @@ spec:
             requests:
               cpu: 50m
               memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gufo-controller
+  namespace: ai
+  labels:
+    app.kubernetes.io/name: gufo-controller
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: gufo-controller
+  ports:
+    - name: dashboard
+      port: 80
+      targetPort: dashboard
+      protocol: TCP
+    - name: gateway
+      port: 8080
+      targetPort: gateway
+      protocol: TCP
