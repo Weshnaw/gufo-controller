@@ -1,0 +1,415 @@
+# Generated CustomResourceDefinitions for the bfall.me API group.
+# Regenerate with: cargo run -q -- manifest --crds-only > deploy/crds.yaml
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: gufofleets.bfall.me
+spec:
+  group: bfall.me
+  names:
+    categories:
+    - gufo
+    kind: GufoFleet
+    plural: gufofleets
+    shortNames:
+    - fleet
+    singular: gufofleet
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.telemetry.prometheusUrl
+      name: Telemetry
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for GufoFleetSpec via `CustomResource`
+        properties:
+          spec:
+            description: Shared configuration for every model managed by a fleet.
+            properties:
+              extensionsMountPath:
+                default: /home/gufo/.local/share/gufo/extensions
+                description: Mount path of the extensions PVC.
+                type: string
+              extensionsPvc:
+                description: Name of the externally-managed extensions PVC, when any model uses it.
+                nullable: true
+                type: string
+              gpuBudget:
+                description: Optional headroom caps; absent means pure reality-driven admission.
+                nullable: true
+                properties:
+                  maxHotHeadroom:
+                    description: Maximum headroom that may be occupied by fleet models at once.
+                    nullable: true
+                    x-kubernetes-int-or-string: true
+                  reserve:
+                    description: Headroom that must remain free after all fleet models are hot.
+                    nullable: true
+                    x-kubernetes-int-or-string: true
+                type: object
+              hfTokenSecret:
+                description: |-
+                  Secret carrying the Hugging Face token injected into install
+                  containers.
+                properties:
+                  key:
+                    description: The key of the secret to select from.  Must be a valid secret key.
+                    type: string
+                  name:
+                    description: 'Name of the referent. This field is effectively required, but due to backwards compatibility is allowed to be empty. Instances of this type with an empty value here are almost certainly wrong. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names'
+                    type: string
+                  optional:
+                    description: Specify whether the Secret or its key must be defined
+                    type: boolean
+                required:
+                - key
+                - name
+                type: object
+              image:
+                description: gufo runtime image for init and serve containers.
+                type: string
+              imagePullPolicy:
+                default: Always
+                description: Image pull policy; the gufo convention is `Always`.
+                type: string
+              modelsMountPath:
+                default: /models
+                description: Mount path of the models PVC.
+                type: string
+              modelsPvc:
+                description: |-
+                  Name of the externally-managed models PVC, mounted read-only into
+                  serve containers.
+                type: string
+              nodeSelector:
+                additionalProperties:
+                  type: string
+                description: |-
+                  Node placement, typically the NFD label
+                  `feature.node.kubernetes.io/amd-gpu: "true"`.
+                type: object
+              telemetry:
+                description: |-
+                  Telemetry source for reality-driven admission; absent disables
+                  headroom checks entirely.
+                nullable: true
+                properties:
+                  headroomQuery:
+                    description: |-
+                      PromQL returning a single instant vector with headroom in bytes
+                      (for example `node_memory_MemAvailable_bytes{instance="..."}`).
+                    type: string
+                  prometheusUrl:
+                    description: Base URL of the Prometheus query API.
+                    type: string
+                required:
+                - headroomQuery
+                - prometheusUrl
+                type: object
+              terminationGraceSeconds:
+                default: 60
+                description: Pod termination grace period in seconds.
+                format: int64
+                type: integer
+              wake:
+                default:
+                  idleTimeoutSeconds: 300
+                  waitForRoomSeconds: 0
+                  wakeTimeoutSeconds: 600
+                description: Gateway wake policy.
+                properties:
+                  idleTimeoutSeconds:
+                    default: 300
+                    description: |-
+                      How long an auto-warmed (not user-enabled) model stays hot with no
+                      proxied traffic before spinning back down.
+                    format: int64
+                    type: integer
+                  waitForRoomSeconds:
+                    default: 0
+                    description: |-
+                      Grace window during which a request for a capacity-blocked model
+                      polls for room before failing; `0` fails immediately.
+                    format: int64
+                    type: integer
+                  wakeTimeoutSeconds:
+                    default: 600
+                    description: How long a triggering request waits for the model to become ready.
+                    format: int64
+                    type: integer
+                type: object
+            required:
+            - hfTokenSecret
+            - image
+            - modelsPvc
+            - nodeSelector
+            type: object
+          status:
+            description: Observed state of a fleet.
+            nullable: true
+            properties:
+              headroomBytes:
+                description: Latest observed headroom in bytes, when telemetry is configured.
+                format: int64
+                nullable: true
+                type: integer
+              headroomObservedAt:
+                description: RFC 3339 timestamp of the last headroom observation.
+                nullable: true
+                type: string
+            type: object
+        required:
+        - spec
+        title: GufoFleet
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: gufomodels.bfall.me
+spec:
+  group: bfall.me
+  names:
+    categories:
+    - gufo
+    kind: GufoModel
+    plural: gufomodels
+    shortNames:
+    - gm
+    singular: gufomodel
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.servedModelName
+      name: Served
+      type: string
+    - jsonPath: .spec.modality
+      name: Modality
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.enabled
+      name: Enabled
+      type: boolean
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for GufoModelSpec via `CustomResource`
+        properties:
+          spec:
+            description: Desired and observed state of one gufo-served model.
+            properties:
+              autoWarm:
+                default: false
+                description: |-
+                  Gateway-controlled temporary desire to keep the model hot until it
+                  goes idle; independent of and invisible to the user toggle.
+                type: boolean
+              enabled:
+                default: false
+                description: User-controlled desire to keep the model hot (dashboard toggle).
+                type: boolean
+              fleet:
+                description: Name of the `GufoFleet` this model belongs to.
+                type: string
+              install:
+                default: []
+                description: |-
+                  Weight provisioning sources, each run as its own sequential init
+                  container; empty means the weights are already present on the models
+                  PVC. A model spanning several repos (e.g. main weights plus a draft)
+                  lists one entry per repo.
+                items:
+                  description: Specification of the init container that provisions model weights.
+                  properties:
+                    files:
+                      description: Explicit file list to download; only used by method `hf`.
+                      items:
+                        type: string
+                      nullable: true
+                      type: array
+                    localDir:
+                      description: |-
+                        Directory name under the models mount to download into; only used by
+                        method `hf`. Defaults to the last path segment of the repo id.
+                      nullable: true
+                      type: string
+                    method:
+                      default: store
+                      description: Provisioning method; defaults to `store`.
+                      enum:
+                      - store
+                      - hf
+                      type: string
+                    name:
+                      description: Store model name (method `store`) or Hugging Face repo id (method `hf`).
+                      type: string
+                    revision:
+                      description: Revision/commit pin; only used by method `hf`.
+                      nullable: true
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+              modality:
+                description: Inference modality this model serves.
+                enum:
+                - llm
+                - embedding
+                - rerank
+                - tts
+                - image
+                - video
+                type: string
+              serve:
+                description: Serve command and pod extras.
+                properties:
+                  args:
+                    description: |-
+                      Arguments appended to `gufo serve --host 0.0.0.0 --port 8080`,
+                      starting with the modality word (for example
+                      `["llm", "--model", "flash-next-q4"]`).
+                    items:
+                      type: string
+                    type: array
+                  emptyDirVolumes:
+                    description: Additional `emptyDir` volumes for job scratch space.
+                    items:
+                      description: A scratch `emptyDir` volume mounted into the serve container.
+                      properties:
+                        mountPath:
+                          description: Mount path inside the serve container.
+                          type: string
+                        name:
+                          description: Volume name.
+                          type: string
+                      required:
+                      - mountPath
+                      - name
+                      type: object
+                    type: array
+                  hostPathVolumes:
+                    description: |-
+                      Additional host device paths beyond the standard `/dev/kfd` and
+                      `/dev/dri` (for example `/dev/accel/accel0`).
+                    items:
+                      description: A host device path mounted into the serve container (GPU devices).
+                      properties:
+                        hostPath:
+                          description: Path on the host node.
+                          type: string
+                        mountPath:
+                          description: Mount path inside the serve container.
+                          type: string
+                        name:
+                          description: Volume name.
+                          type: string
+                      required:
+                      - hostPath
+                      - mountPath
+                      - name
+                      type: object
+                    type: array
+                  useExtensionsVolume:
+                    default: false
+                    description: Mount the fleet's extensions PVC at the fleet extensions path.
+                    type: boolean
+                required:
+                - args
+                type: object
+              servedModelName:
+                description: Model name advertised through `/v1/models` and matched on requests.
+                type: string
+            required:
+            - fleet
+            - modality
+            - serve
+            - servedModelName
+            type: object
+          status:
+            description: Observed state of a model serve.
+            nullable: true
+            properties:
+              conditions:
+                description: Standard conditions; `BudgetBlocked` explains refused wakes.
+                items:
+                  description: Condition contains details for one aspect of the current state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: lastTransitionTime is the last time the condition transitioned from one status to another. This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: message is a human readable message indicating details about the transition. This may be an empty string.
+                      type: string
+                    observedGeneration:
+                      description: observedGeneration represents the .metadata.generation that the condition was set based upon. For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date with respect to the current state of the instance.
+                      format: int64
+                      type: integer
+                    reason:
+                      description: reason contains a programmatic identifier indicating the reason for the condition's last transition. Producers of specific condition types may define expected values and meanings for this field, and whether the values are considered a guaranteed API. The value should be a CamelCase string. This field may not be empty.
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              measuredHeadroomBytes:
+                description: |-
+                  Headroom bytes this model was measured to occupy, across its most
+                  recent clean wake; absent until first measured.
+                format: int64
+                nullable: true
+                type: integer
+              observedGeneration:
+                description: Generation this status reflects.
+                format: int64
+                nullable: true
+                type: integer
+              phase:
+                description: Lifecycle phase of a model serve.
+                enum:
+                - Cold
+                - Warming
+                - Hot
+                - Degraded
+                nullable: true
+                type: string
+              replicas:
+                description: Replicas of the owned Deployment.
+                format: int32
+                nullable: true
+                type: integer
+              wakeStartHeadroomBytes:
+                description: |-
+                  Headroom bytes observed immediately before the in-progress wake,
+                  used to compute the measured cost once the pod is ready.
+                format: int64
+                nullable: true
+                type: integer
+            type: object
+        required:
+        - spec
+        title: GufoModel
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

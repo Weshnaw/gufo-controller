@@ -493,7 +493,7 @@ spec:
       serviceAccountName: gufo-controller
       containers:
         - name: gufo-controller
-          image: ghcr.io/__OWNER__/gufo-controller/gufo-controller:__IMAGE_TAG__
+          image: ghcr.io/Weshnaw/gufo-controller/gufo-controller:latest
           imagePullPolicy: Always
           args:
             - --namespace
